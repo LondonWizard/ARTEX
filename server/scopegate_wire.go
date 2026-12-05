@@ -58,6 +58,23 @@ func (m *Manager) setupScopeGate() {
 		m.traffic.SetGate(g)
 	}
 
+	// Safety interlock: the gate only intercepts egress ROUTED through the
+	// recording proxy, and routing happens only when traffic capture is on. So if
+	// attack is enabled, force capture on — otherwise agents would egress directly
+	// and bypass the gate. This also guarantees every attack request is recorded
+	// (reproducibility). If the proxy is disabled entirely, say so loudly.
+	if enabled {
+		if m.traffic == nil {
+			log.Printf("[scopegate] WARNING: attack is enabled but the recording proxy is DISABLED (--proxy empty): egress CANNOT be gated or recorded. Restart ARTEX with --proxy set.")
+		} else if !m.TrafficEnabled() {
+			if err := m.SetTrafficEnabled(true); err != nil {
+				log.Printf("[scopegate] could not force traffic capture on: %v", err)
+			} else {
+				log.Printf("[scopegate] attack enabled → traffic capture forced ON so all egress routes through the gate and is recorded")
+			}
+		}
+	}
+
 	st := g.Status()
 	total := st.Hosts + st.Suffixes + st.IPs + st.CIDRs
 	if enabled {
