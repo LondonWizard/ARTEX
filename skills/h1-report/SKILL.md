@@ -1,16 +1,21 @@
 ---
 name: h1-report
-description: Turn a VERIFIED whop.com finding into a submission-ready HackerOne report directory (English report + plain-language version for non-technical staff + raw evidence + remediation), with severity computed by CVSS 4.0. Use this skill for every finding on the Whop program, in preference to the generic `report` skill. TRIGGER: a finding has been reproduced twice with a negative control and is ready to be written up; or before marking an intent done when it produced a new finding.
+description: Turn a VERIFIED finding on an authorized target into a submission-ready report directory — a plain-English lead a non-technical reader understands first, a HackerOne-format submission, a "How the receiving company can confirm this" block (copy-paste repro + find-it-in-your-logs), raw evidence and remediation — with severity computed by CVSS 4.0. Use this for EVERY finding on any authorized target, in preference to the generic `report` skill. TRIGGER: a finding has been reproduced twice with a negative control and is ready to be written up; or before marking an intent done when it produced a new finding.
 ---
 
-# h1-report — Whop / HackerOne report contract (CVSS 4.0)
+# h1-report — reproducible, plain-English report contract (CVSS 4.0)
 
-This skill is the ONLY report format used for the Whop program. It replaces the generic `report`
-skill (which emits DOCX in Chinese for Chinese SRCs). Do not emit DOCX.
+This is ARTEX's report contract for ANY authorized target. Throughout, **"the receiving company"**
+means the owner of the target you are authorized to test (the program running the bug bounty, the
+customer who hired the test). Keep it target-neutral: never hard-code one program's name, hosts or
+log stack into the skill — read them from the finding's own evidence.
 
-**Language rule:** everything a Whop reviewer reads (`01`–`05`) is written in **English**. The
-original Chinese analysis is preserved verbatim inside `04-evidence.md`, and the Chinese title is
-kept in `meta.json.title_original`. Never lose the original text.
+This is the default report format. It replaces the generic `report` skill (which emits DOCX in
+Chinese). Do not emit DOCX.
+
+**Language rule:** everything the reviewer reads (`00`–`05`) is written in **plain English**. Any
+original non-English analysis is preserved verbatim inside `04-evidence.md`, and the original title
+is kept in `meta.json.title_original`. Never lose the original text.
 
 **Severity rule:** severity is **not** a judgement call. It is the **CVSS v4.0 base score**,
 computed with the bundled tool, and the directory it lands in is derived from that score:
@@ -63,15 +68,15 @@ Missing any of the four? Go back and get it. An unverified finding stays `pendin
 - `<SEVERITY>` is the CVSS-band directory from the table above, uppercase.
 - `F<id>` zero-padded: `F040`, `F106`.
 - `<slug>`: lowercase ASCII kebab, ≤ 50 chars, **asset first** then defect:
-  `mkkt-supabase-auth-sessions-ato`, `media-proxy-stored-xss`, `graphql-userstat-earnings-leak`.
+  `acme-store-session-table-ato`, `media-proxy-stored-xss`, `graphql-userstat-earnings-leak`.
 
 Each directory contains exactly:
 
 ```
 00-overview.md              PLAIN-ENGLISH LEAD — read first by anyone (§2a). No jargon.
 01-hackerone-report.md      the submission text, for a HackerOne triager
-02-simple-description.md     plain language, for a non-technical Whop employee
-03-verification.md          reproduce-twice matrix, controls, "How Whop can confirm this" (§4), gaps
+02-simple-description.md     plain language, for a non-technical employee of the receiving company
+03-verification.md          reproduce-twice matrix, controls, "How the company can confirm this" (§4), gaps
 04-evidence.md              evidence index + original Chinese analysis verbatim
 05-remediation.md           what to change, with a code sketch
 meta.json                   machine-readable record (§7)
@@ -84,8 +89,8 @@ affected, and how bad it is, with no status codes or acronyms. The technical `01
 and the detailed recreation steps come **after** it. The published single-file (built by the
 reporting-side flatten step) is assembled in exactly that order.
 
-**Duplicate rule.** Whop runs ~2,000 tenant apps on one template, so the same defect recurs. Before
-creating a directory, check `/app/reports/_index.tsv` (and skim existing `meta.json`) for the same
+**Duplicate rule.** Many targets run many instances (tenant apps, stores, regional sites) on one
+template, so the same defect recurs. Before creating a directory, check `/app/reports/_index.tsv` (and skim existing `meta.json`) for the same
 **root cause** on the same **asset family**.
 - Same root cause, different instance (another tenant app / table / host) → **do not create a second
   directory.** Add a row to the existing report's `## Instances` table in `01` and to `03`, append the
@@ -110,7 +115,7 @@ who will fix it. It must stand on its own with **no status codes, no header name
 Fold in the substance of `02`; `02` may remain as the standalone plain-language file.
 
 ```markdown
-# <Plain-words title: what someone can do. "Anyone can sign in as any MKKT customer">
+# <Plain-words title: what someone can do. "Anyone can sign in as any customer of a store">
 
 **In one sentence:** <the problem, in ordinary words>
 
@@ -121,7 +126,7 @@ become that customer.">
 
 ## Who is affected, and how many
 <Concrete and counted: customers? store owners? advertisers? the platform? Say the number you
-measured — "596 sign-in passes for 4 customers in this one store", "every one of ~2,000 apps built
+measured — "596 sign-in passes for 4 customers in one store", "every one of ~2,000 apps built
 on this template".>
 
 ## How bad is it, and why
@@ -131,7 +136,7 @@ hands over real customers' identities and contact details.">
 ## What to do about it (plain)
 <1-3 imperative sentences a non-engineer can relay. The precise fix is in 05.>
 
-## Can Whop confirm it right now?
+## Can the company confirm it right now?
 <One line, filled from the re-verification pass: "Yes — we re-ran it on 2026-12-05 and it still
 works" or "No longer reproducible as of 2026-12-05 — see 03 for why". If not yet re-verified, say
 "Recorded by our scan; independent re-test pending".>
@@ -144,14 +149,14 @@ Rules for `00`: ≤ 350 words, no code blocks, every number is one you measured,
 ## 2. `01-hackerone-report.md` — the submission
 
 Kept intact for a HackerOne triager — it leads with the form table on purpose. In the published
-report it sits **below** `00` and the "How Whop can confirm this" block, not at the top.
+report it sits **below** `00` and the "How the company can confirm this" block, not at the top.
 
 ```markdown
 # <One sentence: asset — defect — consequence. Name the consequence, not the mechanism.>
 
 | Field | Value |
 |---|---|
-| Program | Whop (HackerOne) |
+| Program / target | `<the authorized program or company>` |
 | Report ID | F<id> |
 | Severity | **<Critical|High|Medium|Low>** — CVSS 4.0 **<score>** (`<vector>`) |
 | Weakness | <CWE-id> — <CWE name> |
@@ -159,7 +164,7 @@ report it sits **below** `00` and the "How Whop can confirm this" block, not at 
 | Authentication required | None (anonymous) | <or "any logged-in user"> |
 | Verification | Independently re-tested | Verified by ARTEX only |
 | Discovered | <YYYY-MM-DD> UTC |
-| Tooling | ARTEX autonomous pentest harness, DeepSeek-V4.1-Flash, via Mullvad (DAITA) |
+| Tooling | ARTEX autonomous pentest harness (the configured LLM); egress source IP + User-Agent recorded for log correlation (§4) |
 
 ## Summary
 <2-4 sentences: what is misconfigured, where, what it hands an attacker. No preamble.>
@@ -202,13 +207,13 @@ metric in the justification table must survive the question "could a triager arg
 
 ---
 
-## 3. `02-simple-description.md` — for a non-technical Whop employee
+## 3. `02-simple-description.md` — for a non-technical employee of the receiving company
 
 The one file a PM, support lead or account manager can act on. Assume they do not know HTTP status
 codes, JWTs, RLS or CORS. ≤ 400 words, no code blocks.
 
 ```markdown
-# <Plain-English title, no jargon: "Anyone can sign in as any MKKT customer">
+# <Plain-English title, no jargon: "Anyone can sign in as any customer of a store">
 
 **In one sentence:** <what is wrong, in ordinary words>
 
@@ -243,7 +248,9 @@ real customer contact details, which carries legal obligations.">
 
 ## Environment
 - Date/time (UTC); anonymous (no cookie, no token) or the role used.
-- Egress: Mullvad exit IP (`mullvad_exit_ip: true`, relay hostname).
+- Egress: the ARTEX egress source IP the target saw (captured into each exchange as
+  `X-ARTEX-Egress-IP`; `unresolved` if ARTEX could not resolve it), and the upstream proxy/VPN
+  descriptor if one is configured.
 
 ## Reproduce-twice matrix
 | Run | Request | Status | Result | sha256 of body |
@@ -255,8 +262,8 @@ real customer contact details, which carries legal obligations.">
 | Control | Expected | Observed | Verdict |
 |---|---|---|---|
 
-## How Whop can confirm this
-<!-- REQUIRED in every report. This is the section that makes a finding recreatable on Whop's side,
+## How the company can confirm this
+<!-- REQUIRED in every report. This is the section that makes a finding recreatable on the company's side,
      even when they cannot re-run the exploit themselves. Five labelled parts, all present: -->
 
 **Reproduce (copy-paste):**
@@ -272,20 +279,24 @@ is already fixed; if you get neither, see "If you can't reproduce" below.
 **Preconditions / setup:** <any account, installed app, tenant, or state required; "none —
 anonymous" if so.>
 
-**Find it in your own logs:** <THE KEY PART. Populated from our real re-verification requests —
-never invented. The reporting-side flatten step fills this from `evidence/REQUESTS.jsonl`:
-- our exact request timestamps (UTC),
-- our source (Mullvad exit) IP,
-- our User-Agent `ARTEX-Whop-Pentest/1.0 (authorized security testing; HackerOne: whop)`,
-- the target host + path, and the Cloudflare `cf-ray` of each response,
-- WHICH log to search on your side (app access log / Supabase·PostgREST log / Vercel·Cloudflare
-  edge log) and a sample grep.
-Only include a pointer that is backed by a real captured request. If this finding has not been
-re-verified, write: "Not yet independently re-tested — no server-side pointers to offer yet.">
+**Find it in your own logs:** <THE KEY PART. Populated from REAL captured requests — never invented.
+Filled from `evidence/REQUESTS.jsonl` (written by the re-verification pass) and the `X-ARTEX-*`
+annotations ARTEX stamps on every captured exchange:
+- our exact request timestamps (UTC) — `X-ARTEX-Captured-UTC`,
+- our egress source IP — `X-ARTEX-Egress-IP` (this is the client IP your logs recorded),
+- our stable User-Agent — the value of the `attack_user_agent` setting (identifies ARTEX traffic;
+  set it to include a contact so your team can reach us),
+- the target host + path, and any response correlation id (`cf-ray` / `x-request-id` /
+  `x-amzn-request-id` / `x-vercel-id` — whichever your stack emits, copied from the real response),
+- WHICH log to search on your side — pick from what the target actually runs: your reverse-proxy /
+  CDN / load-balancer access log, your application access log, your database/API gateway log — and
+  give a sample grep (by IP, by User-Agent, by the correlation id).
+Only include a pointer backed by a real captured request. If this finding has not been re-verified,
+write: "Not yet independently re-tested — no server-side pointers to offer yet.">
 
 **If you can't reproduce:** patched (check `05`'s fix test) · needs a specific account/app/tenant ·
-data since deleted · rate-limited · edge-cached · wrong region · the app host now blocks all
-traffic (we saw it return the same error to `/` under several User-Agents).
+data since deleted · rate-limited · edge-cached · wrong region · the host now blocks all traffic
+(we saw it return the same error to `/` under several User-Agents).
 
 ## Re-verification verdict
 <!-- Set from the reporting-side reverify runner. One of: -->
@@ -295,7 +306,7 @@ traffic (we saw it return the same error to `/` under several User-Agents).
 - **NOT-REPRODUCIBLE AS OF <UTC>** — give the concrete reason (patched / needs an account / data
   deleted / rate-limited / region / host offline). A finding in this state is moved OUT of the
   confirmed set: `meta.json.reproduce_status` is set, and it is listed separately in the index so
-  Whop is never asked to recreate something we can no longer reproduce.
+  the receiving company is never asked to recreate something we can no longer reproduce.
 
 ## What was NOT proven
 <Honest gap list. A short truthful one beats a long confident one.>
@@ -342,22 +353,25 @@ third-party key **is** the finding. PII: keep the first 3 examples, summarise th
 ### `evidence/REQUESTS.jsonl` — the log-correlatable capture (one JSON object per request)
 
 Written by the reporting-side re-verification runner `run/reverify.py` (not by hand). Each line is
-one replayed request with everything Whop needs to locate it in their own logs:
+one replayed request with everything the receiving company needs to locate it in their own logs:
 
 ```json
 {"request_utc":"2026-12-05T20:29:42.153Z","method":"GET",
- "url":"https://vpxkohyhxmbnieqqpzma.supabase.co/rest/v1/auth_sessions?select=*",
- "request_headers_sent":{"apikey":"<anon-jwt>","User-Agent":"ARTEX-Whop-Pentest/1.0 (authorized security testing; HackerOne: whop)"},
- "http_code":200,"response_status_line":"HTTP/2 200","cf_ray":"a655cdf3db19675f-ATL",
- "server_date":"Sat, 05 Dec 2026 20:29:42 GMT","target_remote_ip":"172.64.149.246",
+ "url":"https://api.example.com/v1/orders?all=true",
+ "request_headers_sent":{"Authorization":"<token-or-none>","User-Agent":"<attack_user_agent value>"},
+ "egress_source_ip":"203.0.113.7",
+ "http_code":200,"response_status_line":"HTTP/2 200","correlation_id":"x-request-id: 9f2c…",
+ "server_date":"Sat, 05 Dec 2026 20:29:42 GMT","target_remote_ip":"198.51.100.10",
  "response_size_bytes":59392,"response_body_sha256":"…","response_body":"…(PII-truncated)…"}
 ```
 
-The runner also writes, in a sidecar **outside** `/app/reports` (so the consolidator never clobbers
-it), `verdict.json` (the verdict + the Mullvad exit IP + relay + UA actually used) and a
+`egress_source_ip` is the IP the target logged as the client (ARTEX's egress; `X-ARTEX-Egress-IP`);
+`correlation_id` copies whatever the real response carried (`cf-ray` / `x-request-id` / `x-amzn-request-id`
+/ `x-vercel-id`). The re-verification pass also writes, in a sidecar **outside** `/app/reports` (so the
+consolidator never clobbers it), `verdict.json` (the verdict + egress IP + UA actually used) and a
 `NOTES.md` table. The "Find it in your own logs" block in `03` is filled from these — only from
-requests that really happened. State-changing requests are recorded but NOT re-issued; a
-`cf-ray` / timestamp is captured only for requests that were actually sent.
+requests that really happened. State-changing requests are recorded but NOT re-issued; a correlation
+id / timestamp is captured only for requests that were actually sent.
 
 ---
 
@@ -406,7 +420,7 @@ too. All three agree or the report is wrong.
 `reproduce_status` / `reverified_utc` / `reverify_verdict` are set by the reporting-side runner, not
 by the discovery agent. Leave them `pending` / `null` at write time; the re-verification pass fills
 them from a real re-test. A `not-reproducible` finding is kept (never deleted) but surfaced
-separately in the index so Whop is not asked to recreate it.
+separately in the index so the receiving company is not asked to recreate it.
 
 ---
 
@@ -444,7 +458,7 @@ unless the victim really must confirm something.
 1. `ls -R /app/reports/<SEV>/F<id>-<slug>` shows all seven files (`00`–`05` + `meta.json`) + `evidence/`.
 2. `meta.json` severity == CVSS rating == directory name. Re-read the score you computed.
 3. Re-read `00` and `02` and delete any word a non-engineer would not know (no status codes, no acronyms).
-4. `03` has the "How Whop can confirm this" section with all five labelled parts. The "Find it in
+4. `03` has the "How the company can confirm this" section with all five labelled parts. The "Find it in
    your own logs" part is either filled from real captured requests or honestly says "not yet
    re-tested" — never an invented timestamp, IP or log line.
 5. Every claim in `01` maps to a row in `04`'s index table.
