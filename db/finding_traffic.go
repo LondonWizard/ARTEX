@@ -476,6 +476,13 @@ ON CONFLICT(finding_id) DO UPDATE SET description=excluded.description, impact=e
 func (s *ExplorationStore) RecordFinding(ctx context.Context, in RecordFindingInput) (out *RecordedFinding, err error) {
 	in.ExplorationID = s.expID
 	err = s.db.WithEvidenceTx(ctx, func(tx *sql.Tx) error { var e error; out, e = RecordFindingTx(ctx, tx, in, nil); return e })
+	// Bug memory (artex-rebuild-01): fold the confirmed finding into the durable,
+	// cross-target primitive store so the planner can recall and chain it later.
+	// Best-effort and outside the evidence tx — a bug-memory error must never fail
+	// the finding write.
+	if err == nil && out != nil && out.FindingID > 0 {
+		s.db.recordPrimitiveFromFinding(in, out.FindingID)
+	}
 	return
 }
 

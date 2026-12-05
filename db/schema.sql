@@ -1063,3 +1063,77 @@ CREATE TRIGGER IF NOT EXISTS trg_conversation_retest_delete BEFORE DELETE ON con
  UPDATE finding_retests SET status='stopped',error='复测会话已删除',finished_at=(strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
  WHERE conversation_id=OLD.id AND status IN ('pending','running');
 END;
+
+-- =====================================================================
+-- Bug memory (artex-rebuild-01): durable, CROSS-target store of prior
+-- findings reduced to reusable EXPLOIT PRIMITIVES, plus a primitive->primitive
+-- "chains_into" graph and the recorded multi-step chains. The planner consults
+-- these when planning intents on a new target so old bugs feed new, higher-impact
+-- exploit chains instead of each target being explored from scratch. New tables
+-- (this repo has no column-migration framework); created at every startup.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS bug_memory_primitives (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind             TEXT NOT NULL,                 -- normalized primitive kind (see bug_memory_edges)
+    fingerprint      TEXT NOT NULL UNIQUE,          -- stable id: kind + normalized signal (tech/provider/endpoint-template)
+    title            TEXT NOT NULL DEFAULT '',
+    detail JSON CHECK (json_valid(detail)) NOT NULL DEFAULT '{}',  -- what it grants / how to wield / what it chains into
+    vulnclass        TEXT NOT NULL DEFAULT '',
+    severity         TEXT NOT NULL DEFAULT '',
+    tech             TEXT NOT NULL DEFAULT '',       -- associated technology/provider (supabase, jwt, s3, nginx, firebase...)
+    company_id       INTEGER REFERENCES companies(id) ON DELETE SET NULL,
+    asset_id         INTEGER REFERENCES assets(id) ON DELETE SET NULL,
+    source_finding_id INTEGER REFERENCES findings(id) ON DELETE SET NULL,
+    source_task_id   INTEGER,
+    times_seen       INTEGER NOT NULL DEFAULT 1,
+    status           TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','retired')),
+    first_seen       DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00'),
+    last_seen        DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
+);
+CREATE INDEX IF NOT EXISTS idx_bmp_kind ON bug_memory_primitives(kind, status, times_seen DESC);
+CREATE INDEX IF NOT EXISTS idx_bmp_tech ON bug_memory_primitives(tech) WHERE tech <> '';
+CREATE INDEX IF NOT EXISTS idx_bmp_company ON bug_memory_primitives(company_id) WHERE company_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS bug_memory_edges (
+    from_kind TEXT NOT NULL,
+    to_kind   TEXT NOT NULL,
+    rationale TEXT NOT NULL DEFAULT '',
+    weight    INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (from_kind, to_kind)
+);
+
+CREATE TABLE IF NOT EXISTS bug_memory_chains (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    name               TEXT NOT NULL DEFAULT '',
+    steps JSON CHECK (json_valid(steps)) NOT NULL DEFAULT '[]',               -- ordered [{kind, primitive_id?, note}]
+    source_finding_ids JSON CHECK (json_valid(source_finding_ids)) NOT NULL DEFAULT '[]',
+    result_finding_id  INTEGER REFERENCES findings(id) ON DELETE SET NULL,     -- the new higher-impact finding this chain produced
+    task_id            INTEGER,
+    company_id         INTEGER REFERENCES companies(id) ON DELETE SET NULL,
+    created_at         DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
+);
+CREATE INDEX IF NOT EXISTS idx_bmc_task ON bug_memory_chains(task_id, created_at DESC);
+
+-- Seed the known exploit-chaining playbook (idempotent). These edges are what let
+-- the planner reason "I have primitive X, what higher-impact bug does X unlock?".
+INSERT OR IGNORE INTO bug_memory_edges(from_kind,to_kind,rationale,weight) VALUES
+  ('leaked_key','enumerate','a leaked API/service key lets you enumerate objects/records the key can read',3),
+  ('leaked_key','data_exfil','a leaked key often reads data it should not (bulk PII/secrets)',3),
+  ('leaked_key','privilege_escalation','a service/admin key can perform privileged actions',2),
+  ('secret','leaked_key','a leaked secret frequently IS or yields a usable credential/key',3),
+  ('idor','enumerate','an IDOR exposes one object; iterate the id to enumerate all',3),
+  ('idor','data_exfil','enumerable IDOR over sensitive objects yields bulk exfiltration',3),
+  ('idor','account_takeover','IDOR on account/profile write enables takeover',2),
+  ('open_redirect','token_theft','an open redirect can leak OAuth/reset tokens to an attacker-controlled host',3),
+  ('token_theft','account_takeover','a stolen session/OAuth/reset token takes over the account',3),
+  ('auth_gap','privilege_escalation','a missing authorization check lets a low-priv user act as high-priv',3),
+  ('auth_gap','data_exfil','a missing authZ check exposes other tenants data',2),
+  ('ssrf','cloud_metadata','SSRF to 169.254.169.254 reads cloud instance metadata',3),
+  ('cloud_metadata','leaked_key','instance metadata yields temporary cloud credentials',3),
+  ('credential','lateral_movement','valid credentials enable movement to adjacent systems',2),
+  ('leaked_key','lateral_movement','a cloud key enables lateral movement across the account',2),
+  ('subdomain_takeover','token_theft','a taken-over subdomain receives cookies/tokens scoped to the parent',2),
+  ('sqli','data_exfil','SQL injection reads arbitrary database rows',3),
+  ('sqli','auth_gap','SQLi in auth can bypass login',2),
+  ('ssti','rce','server-side template injection commonly escalates to code execution',3),
+  ('enumerate','data_exfil','enumerated object ids drive bulk data extraction',2);
