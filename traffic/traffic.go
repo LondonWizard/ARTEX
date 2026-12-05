@@ -34,6 +34,7 @@ import (
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/bcyw/artex/db"
+	"github.com/bcyw/artex/scopegate"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	_ "modernc.org/sqlite"
 )
@@ -172,6 +173,17 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// gate is the process-wide authorization gate consulted on every request
+	// before it egresses (see gate.go, sink.Requestheaders). Nil = no gate wired
+	// (legacy/tests); the proxy then records as before. When wired, an out-of-scope
+	// or attack-disabled request is answered locally with a 403 and never sent.
+	gate *scopegate.Gate
+	// egress holds the resolved identity targets see for our traffic — the egress
+	// source IP, the stable User-Agent, and the upstream descriptor — so every
+	// recorded exchange can be annotated with how the company can find it in their
+	// logs. Resolved best-effort; nil until resolved.
+	egress  atomic.Pointer[EgressIdentity]
+	blocked atomic.Int64 // count of requests refused by the scope gate
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -487,6 +499,13 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
+	// Reproducibility annotation: stamp how the receiving company can find THIS
+	// request in their logs — our egress source IP, the stable UA actually used,
+	// and the exact capture time in UTC. These X-ARTEX-* lines are annotations of
+	// the stored capture only (the request already went out); a replayer must strip
+	// X-ARTEX-* before re-sending. Kept in req_head so they travel into every
+	// evidence snapshot with zero schema change.
+	reqHead += t.egressAnnotation(now)
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.

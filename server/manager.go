@@ -19,6 +19,7 @@ import (
 	"github.com/bcyw/artex/enrich"
 	"github.com/bcyw/artex/guard"
 	"github.com/bcyw/artex/intercept"
+	"github.com/bcyw/artex/scopegate"
 	"github.com/bcyw/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -245,6 +246,10 @@ type Manager struct {
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
+	// scopeGate is the process-wide authorization gate for attack/recon egress.
+	// Default-deny: nothing is attacked until an operator sets an allow-scope and
+	// enables attack. Attached to the recording proxy; see setupScopeGate.
+	scopeGate *scopegate.Gate
 }
 
 // Settings keys the UI toggles at runtime.
@@ -447,6 +452,10 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
+	// Authorization gate: build it, apply the off-by-default policy, load the
+	// allow-scope and attach it to the recording proxy BEFORE any task can run,
+	// so no attack/recon egress is possible until an operator arms it.
+	m.setupScopeGate()
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.
 	m.syncBrowserMCPProxy()
