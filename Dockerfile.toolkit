@@ -1,0 +1,6 @@
+# ARTEX + pentest toolkit. Built FROM the stock image so every ARTEX change carries through.
+FROM artex:local
+USER root
+ENV PATH=/opt/tools:/usr/local/bin:$PATH
+COPY install-toolkit.sh /tmp/install-toolkit.sh
+RUN bash /tmp/install-toolkit.sh
