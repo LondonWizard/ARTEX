@@ -1,0 +1,68 @@
+# ARTEX — deploy-ready, scope-gated compose (artex-rebuild-01).
+#
+# One-command deploy of an authorized autonomous pentest. Attack egress is OFF by
+# default: ARTEX refuses every target until you set an explicit allow-scope AND
+# turn attack on. Nothing is attacked on first boot.
+#
+#   1) cp .env.deploy.example .env           # fill in an LLM key + your scope
+#   2) docker compose -f docker-compose.deploy.yml up -d --build
+#   3) open http://localhost:8787
+#
+# To arm it against an authorized target, set BOTH in .env (or the UI):
+#   ARTEX_SCOPE=example.com,api.example.com,203.0.113.0/24
+#   ARTEX_ATTACK_ENABLED=1
+# then `docker compose -f docker-compose.deploy.yml up -d`. Out-of-scope egress is
+# refused at the recording proxy and never leaves the container.
+#
+# Scope is also configurable at runtime from the UI (add_task_scope /
+# add_company_scope) or by editing data/scope.allow (one host/CIDR per line) —
+# the gate reloads within ~20s. The LLM provider egress is DIRECT and never gated.
+
+services:
+  artex:
+    build:
+      context: .
+      target: source           # compile web + Go in-image; host needs only docker
+      args:
+        ARTEX_VERSION: ${ARTEX_VERSION:-rebuild01}
+        GOPROXY: ${GOPROXY:-}
+        PLAYWRIGHT_DOWNLOAD_HOST: ${PLAYWRIGHT_DOWNLOAD_HOST:-}
+    image: artex:rebuild01
+    pull_policy: build
+    environment:
+      ARTEX_DB_PATH: /app/data/artex.sqlite
+
+      # ---- authorization gate (the safety switch) ----
+      # OFF by default. Set to 1/true ONLY when you have an allow-scope configured
+      # and authorization to test it. Enabling attack also forces traffic capture
+      # on so every request is gated AND recorded for reproducibility.
+      ARTEX_ATTACK_ENABLED: ${ARTEX_ATTACK_ENABLED:-0}
+      # Comma/space/newline-separated allow-scope. A bare host or domain covers it
+      # and all its subdomains; an IP or CIDR is matched numerically. Empty = deny all.
+      ARTEX_SCOPE: ${ARTEX_SCOPE:-}
+      # Stable identifiable User-Agent stamped on every request so the target can
+      # find ARTEX traffic in their logs. Put a real contact in it.
+      ARTEX_ATTACK_UA: ${ARTEX_ATTACK_UA:-ARTEX-Pentest/1.0 (authorized security testing; contact: set-me@example.com)}
+
+      # ---- LLM (fill at least one; or configure in the UI) ----
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ARTEX_LLM_PROVIDER: ${ARTEX_LLM_PROVIDER:-}
+      ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-}
+      ARTEX_LLM_BASE_URL: ${ARTEX_LLM_BASE_URL:-}
+      # Optional: route the LLM through a proxy (NOT the attack egress proxy).
+      ARTEX_LLM_PROXY: ${ARTEX_LLM_PROXY:-}
+      ARTEX_UPDATE_GITHUB_TOKEN: ${ARTEX_UPDATE_GITHUB_TOKEN:-}
+
+    ports:
+      - "${ARTEX_BIND:-127.0.0.1}:8787:8787"   # web UI + API (bind to localhost by default)
+      # The recording/attack proxy (8788) is deliberately NOT published: it is an
+      # internal egress chokepoint, not a service to expose.
+    volumes:
+      # Persistent data (SQLite business DB + traffic capture + jwt.key). Also the
+      # home of an optional scope.allow (one host/CIDR per line), hot-reloaded.
+      - ./data:/app/data
+      # NOTE: skills are intentionally NOT bind-mounted here, so the image's
+      # upgraded, target-neutral report skills are authoritative. Mount ./skills
+      # only if you deliberately want to override them.
+    restart: unless-stopped
