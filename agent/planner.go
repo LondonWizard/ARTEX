@@ -297,6 +297,31 @@ func renderGraphOverview(data map[string]any) string {
 	return "\n\n【本轮态势（graph_overview 预取，等同你调用该工具的返回；需要细节再按需调 node_detail/list_facts 等）】：\n" + string(b)
 }
 
+// renderBugMemory injects ARTEX's durable cross-target bug memory into the
+// planning round: the most-recurring reusable exploit primitives distilled from
+// PRIOR findings and the higher-impact bugs each is known to chain into. This is
+// what makes the planner "think about old bugs when building new exploit chains"
+// — it is reminded of them every round without having to call recall_bug_memory,
+// and should turn a relevant primitive into a chained multi-step intent. Empty on
+// a fresh deploy (no prior findings yet), so it adds no noise.
+func renderBugMemory(ts *db.ExplorationStore) string {
+	if ts == nil {
+		return ""
+	}
+	rec, err := ts.RecallBugMemory("", "", 8)
+	if err != nil || len(rec.Primitives) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return ""
+	}
+	return "\n\n【漏洞记忆（跨目标，来自过往发现）：下列可复用利用原语曾在其他目标/本任务反复出现(times_seen)，" +
+		"chains/chains_into 给出它们已知能串成的更高危漏洞。planner 应判断本目标是否存在同类原语，" +
+		"若有就据此把已知原语【串成新的多步利用意图】(如 leaked_key→枚举→提权、open_redirect→窃取令牌→接管账户)，" +
+		"并在 add_intent 的 parent_ids/route 中体现血缘；需要按 kind/tech 深查用 recall_bug_memory 工具】：\n" + string(b)
+}
+
 // plannerDefaultTmpl is the built-in EDITABLE body (段 [A]) of the planner prompt,
 // seeded into agent_prompts. Goal is a {{.Goal}} template var; the 中间产物输出规约
 // tail is code-owned (artifactSpec) and appended by plannerSystem after rendering.
@@ -406,7 +431,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
-	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
+	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData()) + renderBugMemory(ts)
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
 	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入(随 situational),让它只做最后
 	// 目标判定、不产新意图。
