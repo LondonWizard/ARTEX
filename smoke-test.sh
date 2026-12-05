@@ -3,6 +3,20 @@
 # egress annotation) and the bug-memory schema on the freshly built image, all
 # self-contained inside the container (a local python target; no external egress).
 set -u
+
+# --- scope assertion (deepseek-node1-harden-01, 2026-12-05) --------------------------------------
+# ARTEX smoke/build containers run ONLY on r740 (192.168.50.80), NEVER on a DeepSeek B300 serving
+# node. On 2026-12-05 an ARTEX/Mullvad container run on node1 (a serving B300) with --network host
+# blackholed the host and took it dark for ~80 min. Serving boxes carry /etc/deepseek-serving-box
+# (and a /usr/local/bin/docker guard). Refuse here if that marker is present.
+if [ -e /etc/deepseek-serving-box ]; then
+  echo "REFUSED: $(hostname) is a DeepSeek B300 SERVING box (/etc/deepseek-serving-box present)." >&2
+  echo "Run the ARTEX smoke test on r740 (192.168.50.80), not on a serving node." >&2
+  echo "  $(head -1 /etc/deepseek-serving-box 2>/dev/null)" >&2
+  exit 3
+fi
+# -------------------------------------------------------------------------------------------------
+
 IMG=artex:rebuild01
 PASS=0; FAIL=0
 ok(){ echo "  PASS: $1"; PASS=$((PASS+1)); }
