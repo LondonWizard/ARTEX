@@ -43,6 +43,12 @@ type Gate struct {
 	snap        *snapshot
 	ua          string          // stable identifiable User-Agent stamped on egress
 	alwaysAllow map[string]bool // narrow infra allow-list (exact hosts), always permitted
+	// allowLoopback re-enables loopback targets (127.0.0.0/8, ::1, "localhost").
+	// It is OFF by default: ARTEX never attacks its own loopback, and blocking it
+	// is an SSRF-to-self safety net. It exists only so the self-contained smoke
+	// test and unit tests can use a local stand-in target; real deploys leave it
+	// off. Set via ARTEX_SCOPEGATE_ALLOW_LOOPBACK=1 (logged loudly at startup).
+	allowLoopback bool
 }
 
 // New returns a gate in its safe default state: DISABLED (deny-all) and empty.
@@ -79,6 +85,21 @@ func (g *Gate) UserAgent() string {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.ua
+}
+
+// SetAllowLoopback toggles whether loopback targets are permitted. OFF by
+// default; see the allowLoopback field. For self-test only.
+func (g *Gate) SetAllowLoopback(b bool) {
+	g.mu.Lock()
+	g.allowLoopback = b
+	g.mu.Unlock()
+}
+
+// AllowLoopback reports whether loopback targets are currently permitted.
+func (g *Gate) AllowLoopback() bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.allowLoopback
 }
 
 // SetAlwaysAllow installs a narrow, explicit set of infra hosts (exact match)
@@ -174,6 +195,11 @@ func (g *Gate) Allow(host string) (bool, string) {
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+	// Unconditional safety net: IMDS/link-local/metadata (and loopback unless
+	// explicitly re-enabled) are refused even if an operator put them in scope.
+	if bad, why := dangerousTarget(h, g.allowLoopback); bad {
+		return false, why
+	}
 	if !g.enabled {
 		return false, "attack disabled: scope gate is off by default — configure an allow-scope and enable it"
 	}
@@ -208,21 +234,22 @@ func (g *Gate) Allow(host string) (bool, string) {
 
 // Status is a diagnostic snapshot for the API/UI and startup logging.
 type Status struct {
-	Enabled     bool     `json:"enabled"`
-	UserAgent   string   `json:"user_agent"`
-	Hosts       int      `json:"hosts"`
-	Suffixes    int      `json:"suffixes"`
-	IPs         int      `json:"ips"`
-	CIDRs       int      `json:"cidrs"`
-	AlwaysAllow int      `json:"always_allow"`
-	Scope       []string `json:"scope"`
+	Enabled       bool     `json:"enabled"`
+	UserAgent     string   `json:"user_agent"`
+	Hosts         int      `json:"hosts"`
+	Suffixes      int      `json:"suffixes"`
+	IPs           int      `json:"ips"`
+	CIDRs         int      `json:"cidrs"`
+	AlwaysAllow   int      `json:"always_allow"`
+	AllowLoopback bool     `json:"allow_loopback"`
+	Scope         []string `json:"scope"`
 }
 
 // Status returns the current gate state.
 func (g *Gate) Status() Status {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	st := Status{Enabled: g.enabled, UserAgent: g.ua, AlwaysAllow: len(g.alwaysAllow)}
+	st := Status{Enabled: g.enabled, UserAgent: g.ua, AlwaysAllow: len(g.alwaysAllow), AllowLoopback: g.allowLoopback}
 	if s := g.snap; s != nil {
 		st.Hosts = len(s.exactHosts)
 		st.Suffixes = len(s.suffixes)
@@ -233,6 +260,51 @@ func (g *Gate) Status() Status {
 		}
 	}
 	return st
+}
+
+// v6imds is the IPv6 cloud instance-metadata address (AWS/GCP link-local).
+var v6imds = net.ParseIP("fd00:ec2::254")
+
+// metadataNames are hostnames that resolve to a cloud metadata endpoint. We
+// cannot resolve arbitrary hostnames inside the gate (no DNS here; the network-
+// namespace firewall is the DNS-rebinding backstop), but the well-known names
+// are refused by name as defense in depth.
+var metadataNames = map[string]bool{
+	"metadata.google.internal": true,
+	"metadata.goog":            true,
+}
+
+// dangerousTarget reports whether a host is one no legitimate engagement may
+// reach from ARTEX regardless of scope: the cloud instance-metadata service
+// (169.254.169.254 / fd00:ec2::254 / metadata.google.internal), the whole IPv4
+// link-local range 169.254.0.0/16, and — unless allowLoopback is set — loopback
+// (127.0.0.0/8, ::1, "localhost"). These are the scanner's own attack surface
+// [design S0497/S0577]. allowLoopback is OFF by default; a true value is only
+// for self-test against a local stand-in target.
+func dangerousTarget(h string, allowLoopback bool) (bool, string) {
+	if h == "localhost" {
+		if allowLoopback {
+			return false, ""
+		}
+		return true, "loopback blocked (scanner's own host); set ARTEX_SCOPEGATE_ALLOW_LOOPBACK=1 only for self-test"
+	}
+	if metadataNames[h] {
+		return true, "cloud instance-metadata endpoint blocked unconditionally"
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return false, ""
+	}
+	if ip.Equal(v6imds) {
+		return true, "IPv6 cloud instance-metadata endpoint blocked unconditionally"
+	}
+	if v4 := ip.To4(); v4 != nil && v4[0] == 169 && v4[1] == 254 {
+		return true, "link-local / cloud IMDS (169.254.0.0/16) blocked unconditionally"
+	}
+	if ip.IsLoopback() && !allowLoopback {
+		return true, "loopback blocked (scanner's own host); set ARTEX_SCOPEGATE_ALLOW_LOOPBACK=1 only for self-test"
+	}
+	return false, ""
 }
 
 // normHost lowercases a host, strips any port and a trailing dot, and trims

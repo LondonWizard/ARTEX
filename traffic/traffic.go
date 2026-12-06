@@ -232,7 +232,28 @@ func Open(dir, addr string) (*Traffic, error) {
 	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
 	// every captured request — intercepted AND transparently tunneled — is
 	// forwarded through it instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	p.SetUpstreamProxy(func(req *http.Request) (*url.URL, error) {
+		// SCOPE DECISION BEFORE ANY UPSTREAM DIAL (closes the HTTPS pre-gate leak).
+		// go-mitmproxy funnels every egress path -- the HTTPS dial-first server-cert
+		// mirror in handleConnect, the HTTP attack path, transparent passthrough and
+		// websocket -- through getUpstreamConn -> getUpstreamProxyUrl -> this closure,
+		// and that runs BEFORE the net.Dial to the target. handleConnect fires the
+		// per-request gate (sink.Requestheaders) but then ignores its 403 and dials
+		// upstream to mirror the server cert, so an out-of-scope CONNECT used to see a
+		// full TCP+TLS session before being refused. Deciding scope here, on the
+		// CONNECT line, and returning an error refuses the dial itself: ZERO bytes
+		// reach the target for an out-of-scope host, over HTTP and HTTPS alike.
+		if g := t.gate; g != nil && req != nil {
+			host := scopeHost(req)
+			if ok, reason := g.Allow(host); !ok {
+				// Requestheaders already counted+logged the block for this flow; this
+				// records that the upstream dial itself was refused (0 egress to target).
+				log.Printf("[scopegate] upstream dial refused before connect (0 egress): %s -- %s", host, reason)
+				return nil, fmt.Errorf("scopegate: refused %q before dial -- %s", host, reason)
+			}
+		}
+		return t.upstream.Load(), nil
+	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
@@ -344,6 +365,18 @@ func ensureBodyOmittedColumn(ctx context.Context, conn *sql.Conn) error {
 
 // hostOnly strips an optional :port, so passthrough keys match whether the host
 // arrives as "example.com:443" (CONNECT) or "example.com" (request URL).
+// scopeHost extracts the bare hostname the scope gate decides on from a proxy
+// request, whether it arrived as a CONNECT ("example.com:443") or as an absolute
+// HTTP URL ("http://example.com/..."). It never returns a port.
+func scopeHost(req *http.Request) string {
+	if req.URL != nil {
+		if h := req.URL.Hostname(); h != "" {
+			return h
+		}
+	}
+	return hostOnly(req.Host)
+}
+
 func hostOnly(hostport string) string {
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
 		return h

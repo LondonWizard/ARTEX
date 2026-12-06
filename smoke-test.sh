@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# artex-rebuild-01 smoke test — proves the scope gate (default-deny + stable-UA +
+# artex-rnd2 smoke test (artex-rnd-improve-01) — proves the scope gate (default-deny + stable-UA +
 # egress annotation) and the bug-memory schema on the freshly built image, all
 # self-contained inside the container (a local python target; no external egress).
 set -u
@@ -17,7 +17,7 @@ if [ -e /etc/deepseek-serving-box ]; then
 fi
 # -------------------------------------------------------------------------------------------------
 
-IMG=artex:rebuild01
+IMG=${IMG:-artex:rnd2}
 PASS=0; FAIL=0
 ok(){ echo "  PASS: $1"; PASS=$((PASS+1)); }
 no(){ echo "  FAIL: $1"; FAIL=$((FAIL+1)); }
@@ -48,7 +48,7 @@ echo "=============================================================="
 echo "PHASE 2 — attack ON, scope=127.0.0.1: in-scope allowed, rest refused"
 echo "=============================================================="
 docker run -d --name artex-smoke-on \
-  -e ARTEX_ATTACK_ENABLED=1 -e ARTEX_SCOPE=127.0.0.1 \
+  -e ARTEX_ATTACK_ENABLED=1 -e ARTEX_SCOPE=127.0.0.1 -e ARTEX_SCOPEGATE_ALLOW_LOOPBACK=1 \
   -e "ARTEX_ATTACK_UA=ARTEX-Pentest/1.0 (smoke-test; contact: test@example.com)" \
   -v "$D2":/app/data "$IMG" >/dev/null
 wait_ready artex-smoke-on || { echo "backend not ready"; docker logs artex-smoke-on 2>&1 | tail -20; cleanup; exit 1; }
@@ -112,6 +112,40 @@ echo "PHASE 4 — generalized report skill baked into the image"
 echo "=============================================================="
 docker exec artex-smoke-on sh -c 'grep -qi "the receiving company" /app/skills/h1-report/SKILL.md && ! grep -qi "whop" /app/skills/h1-report/SKILL.md' \
   && ok "h1-report skill is target-neutral (no Whop, has 'the receiving company')" || no "report skill not generalized in image"
+
+echo "=============================================================="
+echo "PHASE 5 — HTTPS CONNECT scope decision (pre-gate leak fix)"
+echo "=============================================================="
+# Out-of-scope HTTPS CONNECT must be refused ON THE CONNECT LINE, before any
+# upstream dial. curl through the proxy to an out-of-scope HTTPS host must NOT
+# return 200, and the log must show the CONNECT-line refusal (0 egress to target).
+hcode=$(docker exec artex-smoke-on curl -sS -m 8 -x http://127.0.0.1:8788 https://blocked.invalid/ -o /dev/null -w '%{http_code}' 2>/dev/null)
+echo "  out-of-scope HTTPS CONNECT blocked.invalid via proxy -> HTTP ${hcode:-000}"
+[ "$hcode" != "200" ] && ok "out-of-scope HTTPS CONNECT not served (refused)" || no "out-of-scope HTTPS CONNECT returned 200"
+docker logs artex-smoke-on 2>&1 | grep -Eqi "dial refused before connect|BLOCK CONNECT blocked.invalid" \
+  && ok "HTTPS CONNECT refused on the CONNECT line before dialing (0 egress) — the pre-gate leak fix" \
+  || no "no CONNECT-line refusal log for the out-of-scope HTTPS host"
+
+echo "=============================================================="
+echo "PHASE 6 — oracle verification spine + corroboration schema"
+echo "=============================================================="
+RES6=$(docker exec -i artex-smoke-on python3 - <<'PY'
+import sqlite3
+c=sqlite3.connect('/app/data/artex.sqlite')
+allok=True
+for t in ('oracle_receipts','bug_memory_confirmations','oracle_signing_key'):
+    n=c.execute("select count(*) from sqlite_master where type='table' and name=?", (t,)).fetchone()[0]
+    print(f"  table {t}: {'present' if n else 'MISSING'}")
+    allok = allok and n==1
+# the four-state verdict CHECK must be in the receipts table DDL
+ddl=c.execute("select sql from sqlite_master where name='oracle_receipts'").fetchone()
+fourstate = ddl and all(v in ddl[0] for v in ('CONFIRMED','NOT_REPRODUCED','INCONCLUSIVE','SKIPPED'))
+print(f"  oracle_receipts four-state verdict CHECK: {'present' if fourstate else 'MISSING'}")
+print(f"SMOKE_ORACLE={'OK' if (allok and fourstate) else 'MISS'}")
+PY
+)
+echo "$RES6"
+echo "$RES6" | grep -q "SMOKE_ORACLE=OK" && ok "oracle receipt + corroboration tables present (4-state, signed-receipt ready)" || no "oracle schema check failed"
 
 echo
 echo "=============================================================="

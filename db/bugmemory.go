@@ -17,16 +17,22 @@ import (
 // Primitive is one reusable exploit primitive, aggregated across every target it
 // has been seen on (times_seen). It is what the planner recalls.
 type Primitive struct {
-	ID          int64    `json:"id,string"`
-	Kind        string   `json:"kind"`
-	Title       string   `json:"title"`
-	VulnClass   string   `json:"vulnclass,omitempty"`
-	Severity    string   `json:"severity,omitempty"`
-	Tech        string   `json:"tech,omitempty"`
-	TimesSeen   int      `json:"times_seen"`
-	ChainsInto  []string `json:"chains_into,omitempty"`
-	LastSeen    string   `json:"last_seen,omitempty"`
-	SourceFinding int64  `json:"source_finding_id,string,omitempty"`
+	ID            int64    `json:"id,string"`
+	Kind          string   `json:"kind"`
+	Title         string   `json:"title"`
+	VulnClass     string   `json:"vulnclass,omitempty"`
+	Severity      string   `json:"severity,omitempty"`
+	Tech          string   `json:"tech,omitempty"`
+	TimesSeen     int      `json:"times_seen"`
+	ChainsInto    []string `json:"chains_into,omitempty"`
+	LastSeen      string   `json:"last_seen,omitempty"`
+	SourceFinding int64    `json:"source_finding_id,string,omitempty"`
+	// Fingerprint is the stable kind+tech id used to join the corroboration grade.
+	Fingerprint string `json:"fingerprint,omitempty"`
+	// Confirmation is the oracle corroboration grade (design S2.7):
+	// unknown | likely | confirmed. Only "confirmed" (an oracle receipt) may
+	// satisfy a chain prerequisite; "likely" primitives only propose candidates.
+	Confirmation string `json:"confirmation,omitempty"`
 }
 
 // ChainSuggestion is a known "primitive X unlocks higher-impact Y" edge.
@@ -147,6 +153,14 @@ ON CONFLICT(fingerprint) DO UPDATE SET
 		kind, fp, title, string(detail), in.VulnClass, in.Severity, tech, companyID, assetID, nullableFinding(findingID), in.TaskID)
 	if err != nil {
 		log.Printf("[bugmemory] record primitive (finding %d, kind %s): %v", findingID, kind, err)
+		return
+	}
+	// Write-time origin binding (design S2.7): a finding-derived primitive is
+	// "likely", never "confirmed". Only an oracle receipt (RecordOracleVerdict)
+	// can elevate it, so an injected/poisoned "confirmed" claim cannot satisfy a
+	// chain prerequisite. Best-effort; never fails the finding write.
+	if e := d.MarkPrimitiveLikely(fp, "finding"); e != nil {
+		log.Printf("[bugmemory] mark primitive likely (finding %d): %v", findingID, e)
 	}
 }
 
@@ -176,7 +190,8 @@ func (d *DB) Recall(kind, tech string, companyID int64, limit int) (BugMemoryRec
 	if limit <= 0 || limit > 50 {
 		limit = 12
 	}
-	q := `SELECT id,kind,title,vulnclass,severity,tech,times_seen,last_seen,COALESCE(source_finding_id,0)
+	q := `SELECT id,kind,title,vulnclass,severity,tech,times_seen,last_seen,COALESCE(source_finding_id,0),fingerprint,
+  COALESCE((SELECT grade FROM bug_memory_confirmations c WHERE c.primitive_fingerprint=bug_memory_primitives.fingerprint),'unknown')
 FROM bug_memory_primitives WHERE status='active'`
 	var args []any
 	n := 0
@@ -201,7 +216,7 @@ FROM bug_memory_primitives WHERE status='active'`
 	kinds := map[string]bool{}
 	for rows.Next() {
 		var p Primitive
-		if err := rows.Scan(&p.ID, &p.Kind, &p.Title, &p.VulnClass, &p.Severity, &p.Tech, &p.TimesSeen, &p.LastSeen, &p.SourceFinding); err != nil {
+		if err := rows.Scan(&p.ID, &p.Kind, &p.Title, &p.VulnClass, &p.Severity, &p.Tech, &p.TimesSeen, &p.LastSeen, &p.SourceFinding, &p.Fingerprint, &p.Confirmation); err != nil {
 			rows.Close()
 			return out, err
 		}

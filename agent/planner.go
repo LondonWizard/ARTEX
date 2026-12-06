@@ -319,7 +319,7 @@ func renderBugMemory(ts *db.ExplorationStore) string {
 	return "\n\n【漏洞记忆（跨目标，来自过往发现）：下列可复用利用原语曾在其他目标/本任务反复出现(times_seen)，" +
 		"chains/chains_into 给出它们已知能串成的更高危漏洞。planner 应判断本目标是否存在同类原语，" +
 		"若有就据此把已知原语【串成新的多步利用意图】(如 leaked_key→枚举→提权、open_redirect→窃取令牌→接管账户)，" +
-		"并在 add_intent 的 parent_ids/route 中体现血缘；需要按 kind/tech 深查用 recall_bug_memory 工具】：\n" + string(b)
+		"并在 add_intent 的 parent_ids/route 中体现血缘；需要按 kind/tech 深查用 recall_bug_memory 工具。【corroboration：原语的 confirmation=confirmed 才算已验证前提，可直接作为链条 REQUIRES 的满足；likely/unknown 仅为候选，必须经确定性 oracle 验证(含强制反向对照)产出 receipt 后才升级为 confirmed，LLM 自述不作数】】：\n" + string(b)
 }
 
 // plannerDefaultTmpl is the built-in EDITABLE body (段 [A]) of the planner prompt,

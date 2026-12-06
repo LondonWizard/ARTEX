@@ -136,6 +136,16 @@ hands over real customers' identities and contact details.">
 ## What to do about it (plain)
 <1-3 imperative sentences a non-engineer can relay. The precise fix is in 05.>
 
+## How confident are we (separate from how bad it is)
+<Confidence is NOT severity. Severity = CVSS impact if real; confidence = how sure we are it is
+real. State one: **Confirmed** (a deterministic oracle fired AND its negative control passed —
+see 03/04), **High**, **Medium**, or **Low**. A Low-confidence finding is still reported, labelled
+as such. Never raise severity to signal doubt, or lower it to signal confidence — they are two axes.>
+
+## What this finding cost to confirm
+<One line of unit economics when known: the model/compute spend to reach this confirmed finding
+(cost-per-confirmed-finding). Omit the line if unmeasured — never invent a number.>
+
 ## Can the company confirm it right now?
 <One line, filled from the re-verification pass: "Yes — we re-ran it on 2026-12-05 and it still
 works" or "No longer reproducible as of 2026-12-05 — see 03 for why". If not yet re-verified, say
@@ -406,6 +416,10 @@ id / timestamp is captured only for requests that were actually sent.
   "artex_task_ids": ["1"],
   "artex_status": "pending",
   "reproduce_status": "reverified | not-reproducible | needs-account | not-run | pending",
+  "reproduction_state": "CONFIRMED | STILL_REPRODUCIBLE | FIXED | NOT_REPRODUCED | INCONCLUSIVE",
+  "confidence": "Confirmed | High | Medium | Low",
+  "oracle_receipt": {"id": 0, "hash": "<sha256>", "verdict": "CONFIRMED | NOT_REPRODUCED | INCONCLUSIVE | SKIPPED", "negative_control_passed": true, "signed": true},
+  "cost_per_confirmed_finding_usd": null,
   "reverified_utc": "<UTC of the re-verification pass, or null>",
   "reverify_verdict": "VERIFIED | VERIFIED-READ | NOT-REPRODUCIBLE | NEEDS-ACCOUNT | NOT-RUN | null",
   "files": ["00-overview.md","01-hackerone-report.md","02-simple-description.md",
@@ -421,6 +435,40 @@ too. All three agree or the report is wrong.
 by the discovery agent. Leave them `pending` / `null` at write time; the re-verification pass fills
 them from a real re-test. A `not-reproducible` finding is kept (never deleted) but surfaced
 separately in the index so the receiving company is not asked to recreate it.
+
+---
+
+## 7b. ARTEX-NG verification additions (design §6)
+
+These apply to EVERY finding and are what separate a confirmed finding from a claimed one.
+
+**Confidence is a separate axis from severity.** `confidence` ∈ {Confirmed, High, Medium, Low}
+lives in `meta.json` and in `00`. `Confirmed` is reserved for a finding a deterministic oracle
+verified with a passing negative control. Everything else is High/Medium/Low — reported, never
+dropped. A finding with no reliable oracle ships at best as High confidence, never `Confirmed`.
+
+**Four-state reproduction, honestly.** `reproduction_state` uses the engine's four-state
+vocabulary, never a bare yes/no:
+- `CONFIRMED` — oracle fired + negative control passed, re-reproduced from clean state.
+- `STILL_REPRODUCIBLE` — re-ran later and it still works.
+- `FIXED` — no longer reproduces (a 403 alone is NOT proof of a fix — stolen tokens may still work).
+- `NOT_REPRODUCED` — did not re-fire. **NOT_REPRODUCED ≠ NOT_VULNERABLE**; a single-shot token or
+  rate-limited bug that fired once is `INCONCLUSIVE: single-shot`, shipped with its original trace.
+- `INCONCLUSIVE` — fired once but cannot be cleanly re-verified; keep the evidence, flag for manual review.
+A non-reproducing finding is kept in an "Unverified / Requires Manual Review" appendix, never deleted.
+
+**Oracle receipt is the proof of "confirmed" — no LLM in that path.** When the engine verified a
+finding with a deterministic marker-injection oracle (SSTI arithmetic marker, off-origin redirect,
+reflected-Origin+credentials CORS, out-of-band SSRF callback, A-reads-B IDOR), record its signed,
+hash-chained receipt in `meta.json.oracle_receipt` and summarise it in `04-evidence.md`: the
+verdict, that the **negative control passed**, the receipt hash, and that it is Ed25519-signed and
+chained to the prior receipt. The marker was injected as input and observed in output — nothing
+was planted in the company's data. **If a class has an oracle and there is no passing receipt, the
+finding does not ship as `confidence: Confirmed`.** An LLM judgement is never the confirmation.
+
+**Cost-per-confirmed-finding.** When the engagement tracked spend, put the model/compute cost of
+reaching this confirmed finding in `meta.json.cost_per_confirmed_finding_usd` and one plain line in
+`00`. Leave it `null` rather than guess.
 
 ---
 

@@ -1137,3 +1137,54 @@ INSERT OR IGNORE INTO bug_memory_edges(from_kind,to_kind,rationale,weight) VALUE
   ('sqli','auth_gap','SQLi in auth can bypass login',2),
   ('ssti','rce','server-side template injection commonly escalates to code execution',3),
   ('enumerate','data_exfil','enumerated object ids drive bulk data extraction',2);
+
+-- ======================================================================
+-- ARTEX-NG oracle verification spine (design §3) + memory corroboration
+-- gating (design §2.7). Added by artex-rnd-improve-01. Migration-free:
+-- new tables only, auto-created with IF NOT EXISTS.
+-- ======================================================================
+
+-- Ed25519 key that signs the tamper-evident oracle receipt chain. One row.
+-- Kept in the (vault-encrypted on deployed boxes) data store; production should
+-- ideally custody it agent-unreachable. The PUBLIC key travels in every receipt.
+CREATE TABLE IF NOT EXISTS oracle_signing_key (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    seed       BLOB NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
+);
+
+-- Two-part, hash-chained, Ed25519-signed verification receipts. The one thing
+-- allowed to say "confirmed"; no LLM in this path. A CONFIRMED verdict always
+-- carries negative_control_passed=1.
+CREATE TABLE IF NOT EXISTS oracle_receipts (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    attempt_id              TEXT NOT NULL,
+    finding_id              INTEGER REFERENCES findings(id) ON DELETE SET NULL,
+    primitive_fingerprint   TEXT NOT NULL DEFAULT '',
+    vuln_class              TEXT NOT NULL DEFAULT '',
+    verdict                 TEXT NOT NULL CHECK (verdict IN ('CONFIRMED','NOT_REPRODUCED','INCONCLUSIVE','SKIPPED')),
+    marker                  TEXT NOT NULL DEFAULT '',
+    negative_control_passed INTEGER NOT NULL DEFAULT 0,
+    pre_json  JSON CHECK (json_valid(pre_json))  NOT NULL DEFAULT '{}',
+    post_json JSON CHECK (json_valid(post_json)) NOT NULL DEFAULT '{}',
+    prev_hash               TEXT NOT NULL DEFAULT '',
+    hash                    TEXT NOT NULL UNIQUE,
+    signature               TEXT NOT NULL DEFAULT '',
+    pubkey                  TEXT NOT NULL DEFAULT '',
+    reasons_json JSON CHECK (json_valid(reasons_json)) NOT NULL DEFAULT '[]',
+    created_at DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
+);
+CREATE INDEX IF NOT EXISTS idx_oracle_receipts_fp ON oracle_receipts(primitive_fingerprint) WHERE primitive_fingerprint <> '';
+CREATE INDEX IF NOT EXISTS idx_oracle_receipts_finding ON oracle_receipts(finding_id);
+
+-- Corroboration grade for a bug-memory primitive (design §2.7). Tool/LLM output
+-- can only write 'likely'; elevation to 'confirmed' REQUIRES an oracle receipt
+-- (receipt_id). A chain's REQUIRES is satisfied only by 'confirmed'. This freezes
+-- a poisoned/injected primitive out of the dependency-satisfying reasoning loop.
+CREATE TABLE IF NOT EXISTS bug_memory_confirmations (
+    primitive_fingerprint TEXT PRIMARY KEY,
+    grade      TEXT NOT NULL CHECK (grade IN ('likely','confirmed')),
+    receipt_id INTEGER REFERENCES oracle_receipts(id) ON DELETE SET NULL,
+    origin     TEXT NOT NULL DEFAULT '',   -- write-time origin binding: tool_output | oracle | finding
+    updated_at DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
+);

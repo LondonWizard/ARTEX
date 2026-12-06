@@ -17,11 +17,11 @@ import (
 // attack_enabled on. Env vars seed/override the DB settings so a container can be
 // configured entirely through the environment.
 const (
-	settingAttackEnabled = "attack_enabled"     // bool; default false
-	settingAttackUA      = "attack_user_agent"  // stable identifiable UA
-	settingAttackScope   = "attack_scope"       // newline-separated extra scope tokens
+	settingAttackEnabled = "attack_enabled"    // bool; default false
+	settingAttackUA      = "attack_user_agent" // stable identifiable UA
+	settingAttackScope   = "attack_scope"      // newline-separated extra scope tokens
 	defaultAttackUA      = "ARTEX-Pentest/1.0 (+authorized security testing; set attack_user_agent to add contact)"
-	scopeAllowFileName   = "scope.allow"        // one scope token per line, under the data dir
+	scopeAllowFileName   = "scope.allow" // one scope token per line, under the data dir
 	scopeRefreshInterval = 20 * time.Second
 )
 
@@ -52,6 +52,13 @@ func (m *Manager) setupScopeGate() {
 
 	g.SetUserAgent(ua)
 	g.SetEnabled(enabled)
+	// Loopback is blocked by default as an SSRF-to-self safety net. This env
+	// re-enables it for the self-contained smoke test ONLY; never set it in a
+	// real engagement. IMDS/link-local stay blocked regardless.
+	if v, ok := envBool("ARTEX_SCOPEGATE_ALLOW_LOOPBACK"); ok && v {
+		g.SetAllowLoopback(true)
+		log.Printf("[scopegate] ARTEX_SCOPEGATE_ALLOW_LOOPBACK=1 — loopback targets permitted (SELF-TEST ONLY). IMDS/link-local remain blocked.")
+	}
 	m.loadGateScope(g)
 	m.scopeGate = g
 	if m.traffic != nil {
