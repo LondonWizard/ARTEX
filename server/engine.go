@@ -91,6 +91,8 @@ type Engine struct {
 
 	started  sync.Map // taskID -> bool, so Run is idempotent per task
 	lastAct  sync.Map // taskID -> int64 unix, last planner/worker activity (heartbeat)
+	// stallCounts: intentID -> *atomic.Int64, watchdog aborts per intent (U12).
+	stallCounts sync.Map
 	llmCalls sync.Map // taskID -> *int64, actual planner/worker/main-agent LLM calls
 	paused   sync.Map // taskID -> bool, user-paused (planner + workers idle but loops alive)
 	deleting sync.Map // taskID -> bool, delete barrier (no new task-owned writes)
@@ -1053,7 +1055,13 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	hasChatMessage := message != ""
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)
-	emit := func(r db.Activity) { e.emitActivity(t, r) }
+	var wd *stallWatch // armed below once the work context exists (U12)
+	emit := func(r db.Activity) {
+		if wd != nil {
+			wd.beat()
+		}
+		e.emitActivity(t, r)
+	}
 	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
@@ -1064,6 +1072,13 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// per-work child context so the planner's kill_work can stop just this work.
 	workCtx, workCancel := context.WithCancelCause(ectx)
 	e.registerWork(intent.ID, workCancel)
+	wdIntent := intent.ID
+	wd = e.startStallWatch(fmt.Sprintf("task %s intent #%d (%s)", t.ID, intent.ID, name), e.stallAfter(), workCancel, func() {
+		if err := t.Store.TouchIntent(wdIntent); err != nil {
+			log.Printf("[watchdog] heartbeat intent #%d: %v", wdIntent, err)
+		}
+	})
+	defer wd.close()
 	// wrap the guard hooks so steer_work can inject a mid-run course-correction
 	// for THIS intent (drained before the worker's next tool call).
 	iid := intent.ID
@@ -1125,7 +1140,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// unregister would always be true (unregister cancels it) → every completed
 	// work would be wrongly marked stopped.
 	workCause := context.Cause(workCtx)
-	killed := workCtx.Err() != nil && ectx.Err() == nil
+	wd.close()
+	stalled := errors.Is(workCause, errWorkStalled) && ectx.Err() == nil
+	killed := workCtx.Err() != nil && ectx.Err() == nil && !stalled
 	action, completeWork := e.detachWork(intent.ID)
 	// A caller may stop waiting and release its in-memory reservation before the
 	// agent honors cancellation. The named context cause remains authoritative and
@@ -1190,6 +1207,26 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		log.Printf("[worker %s] task %s 意图 #%d 因任务已完成而取消(stopped)", name, t.ID, intent.ID)
 		e.touch(t.ID)
+		return true
+	}
+	// U12: the watchdog aborted a silent run. Give the intent back to the frontier
+	// (a fresh run, possibly another worker) up to maxStallReclaims times, then
+	// block it with a reason so the planner re-plans instead of looping.
+	if stalled {
+		n := e.noteStall(intent.ID)
+		next := "open"
+		if n > maxStallReclaims {
+			next = "blocked"
+		}
+		if err := transitionIntentState(t.Store, intent.ID, "running", next); err != nil {
+			log.Printf("[watchdog] task %s intent #%d stall transition: %v", t.ID, intent.ID, err)
+		}
+		if next == "blocked" {
+			_ = t.Store.SetIntentBlockedReason(intent.ID, "stalled")
+		}
+		log.Printf("[watchdog] task %s intent #%d stalled (%d/%d) -> %s", t.ID, intent.ID, n, maxStallReclaims, next)
+		e.touch(t.ID)
+		t.Notify()
 		return true
 	}
 	// killed by the planner: mark stopped (don't write back results, don't auto-reclaim).

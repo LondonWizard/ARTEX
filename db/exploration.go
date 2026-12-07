@@ -1354,6 +1354,12 @@ WHERE exploration_id=$1 AND kind='goal' AND state='open')`, s.expID).Scan(&exist
 	return exists, err
 }
 
+// TouchIntent refreshes a running intent's updated_at (watchdog heartbeat, U11).
+func (s *ExplorationStore) TouchIntent(id int64) error {
+	_, err := s.db.Exec(`UPDATE exploration_nodes SET updated_at=now() WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running'`, id, s.expID)
+	return err
+}
+
 // ClaimIntent atomically moves an open intent to running. Returns true if claimed.
 func (s *ExplorationStore) ClaimIntent(id int64, owner string) (bool, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET updated_at=now(), state='running', owner=$1
