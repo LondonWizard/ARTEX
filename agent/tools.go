@@ -1322,7 +1322,21 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	// resolve 且 collect:true；明确不收与目录外自造类型在建节点前拒建。
 	// 空类型 = 纯侦察意图，放行且 payload 不写类型键。校验通过后落目录规范名
 	// （别名写法折叠，不存别名原文）与证明物（调用方给的优先，缺省取目录值）。
+	// U14: TTL expiry + open cap + duplicate rejection, enforced in code.
+	routeKey := ""
+	if it.Route != nil {
+		routeKey = routeIdentityFor(normalizedRoute(it.Route))
+	}
+	novelty := db.IntentNoveltyKey(it.Summary, routeKey)
+	if t.ts != nil {
+		if err := t.ts.CheckIntentAdmission(novelty); err != nil {
+			return 0, err
+		}
+	}
 	payload := map[string]any{"summary": it.Summary}
+	if novelty != "" {
+		payload["novelty_key"] = novelty
+	}
 	if vulnType := strings.TrimSpace(it.VulnType); vulnType != "" {
 		catalog := srcCatalog()
 		entry, ok := catalog.lookup(vulnType)
