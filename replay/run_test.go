@@ -186,3 +186,25 @@ func TestExtraHeadersSent(t *testing.T) {
 		t.Fatal("extra header not sent")
 	}
 }
+
+func TestWatchHitsFullBody(t *testing.T) {
+	big := strings.Repeat("x", 5000) + "HCN{T-1}"
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/leak" {
+			fmt.Fprint(w, big)
+			return
+		}
+		fmt.Fprint(w, "nothing")
+	}))
+	defer s.Close()
+	b := &Bundle{Target: s.URL, Steps: []Step{{Name: "a", Method: "GET", URL: "/leak"}}, Assert: []Assertion{{BodyContains: "HCN{"}},
+		Control: &Control{Steps: []Step{{Name: "a", Method: "GET", URL: "/other"}}}}
+	_ = b.Validate()
+	res := Run(context.Background(), b, Options{Watch: []string{"HCN{T-1}", "HCN{T-2}"}})
+	if res.Verdict != Reproduced {
+		t.Fatal(res.Verdict, res.Reason)
+	}
+	if len(res.WatchHits["steps"]) != 1 || res.WatchHits["steps"][0] != "HCN{T-1}" || len(res.WatchHits["control"]) != 0 {
+		t.Fatalf("watch hits %+v", res.WatchHits)
+	}
+}

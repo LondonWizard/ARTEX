@@ -54,6 +54,7 @@ func main() {
 	asJSON := fs.Bool("json", false, "print the full result as JSON")
 	out := fs.String("out", "", "also write the full JSON result here")
 	timeout := fs.Duration("timeout", 5*time.Minute, "overall timeout")
+	watchFile := fs.String("watch-file", "", "file of strings (one per line) to detect in full response bodies (range scoring)")
 	var headers, vars multi
 	fs.Var(&headers, "header", "extra header 'Name: value' on every request (repeatable)")
 	fs.Var(&vars, "var", "override a bundle variable k=v (repeatable)")
@@ -80,6 +81,17 @@ func main() {
 			fail(2, "bad --var %q", kv)
 		}
 		opt.Vars[k] = v
+	}
+	if *watchFile != "" {
+		wb, err := os.ReadFile(*watchFile)
+		if err != nil {
+			fail(2, "watch-file: %v", err)
+		}
+		for _, l := range strings.Split(string(wb), "\n") {
+			if l = strings.TrimSpace(l); l != "" {
+				opt.Watch = append(opt.Watch, l)
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()

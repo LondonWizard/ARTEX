@@ -50,6 +50,11 @@ type Options struct {
 	BodyLimit int64
 	// UserAgent overrides the default UA.
 	UserAgent string
+	// Watch lists strings (e.g. planted flags) searched for in every FULL
+	// response body; matches are reported per phase in Result.WatchHits. Used by
+	// the range scorer, since exchanges keep only a 1 KiB body head.
+	Watch []string
+	hits  *sync.Map // phase|watch -> true, set by Run
 }
 
 // Exchange is one executed request, recorded for evidence.
@@ -98,6 +103,9 @@ type Result struct {
 	BundleSHA   string      `json:"bundle_sha256"`
 	FreshJars   bool        `json:"fresh_identity"`
 	EgressProxy string      `json:"egress_proxy,omitempty"`
+	// WatchHits maps phase ("steps", "setup", "control", "race") to the watched
+	// strings seen in that phase's response bodies.
+	WatchHits map[string][]string `json:"watch_hits,omitempty"`
 }
 
 // Run executes the bundle: Runs independent runs (each with fresh jars and
@@ -112,7 +120,18 @@ func Run(ctx context.Context, b *Bundle, opt Options) *Result {
 	raw, _ := json.Marshal(b)
 	sum := sha256.Sum256(raw)
 	res := &Result{StartedAt: now(), BundleSHA: hex.EncodeToString(sum[:]), FreshJars: true, EgressProxy: redactProxy(opt.Proxy)}
-	defer func() { res.FinishedAt = now() }()
+	opt.hits = &sync.Map{}
+	defer func() {
+		res.FinishedAt = now()
+		opt.hits.Range(func(k, _ any) bool {
+			phase, w, _ := strings.Cut(k.(string), "|")
+			if res.WatchHits == nil {
+				res.WatchHits = map[string][]string{}
+			}
+			res.WatchHits[phase] = append(res.WatchHits[phase], w)
+			return true
+		})
+	}()
 
 	tr, err := transport(opt)
 	if err != nil {
@@ -350,6 +369,14 @@ func do(ctx context.Context, b *Bundle, s Step, phase string, st *runState, opt 
 	}
 	defer resp.Body.Close()
 	rb, _ := io.ReadAll(io.LimitReader(resp.Body, opt.BodyLimit))
+	if opt.hits != nil {
+		full := string(rb)
+		for _, w := range opt.Watch {
+			if w != "" && (strings.Contains(full, w) || strings.Contains(resp.Header.Get("Location"), w) || strings.Contains(strings.Join(resp.Header.Values("Set-Cookie"), ";"), w)) {
+				opt.hits.Store(phase+"|"+w, true)
+			}
+		}
+	}
 	sum := sha256.Sum256(rb)
 	c := &captured{status: resp.StatusCode, header: resp.Header, body: rb, cookie: map[string]string{}}
 	for _, ck := range resp.Cookies() {
