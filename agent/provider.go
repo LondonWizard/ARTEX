@@ -9,6 +9,7 @@ package agent
 
 import (
 	"bytes"
+	"encoding/json"
 	"context"
 	"fmt"
 	"io"
@@ -333,9 +334,16 @@ type quotaAwareTransport struct {
 	// carries; its value is the session id read from the request context. Empty
 	// disables it. See Config.SessionHeaderKey.
 	sessionHeaderKey string
+	// extraBody holds top-level JSON keys merged into every POST body (see
+	// extraBodyFromEnv). nil = no rewrite.
+	extraBody map[string]json.RawMessage
 }
 
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if len(t.extraBody) > 0 && req.Method == http.MethodPost && req.Body != nil {
+		req = req.Clone(req.Context()) // RoundTripper must not mutate the caller's request
+		mergeExtraBody(req, t.extraBody)
+	}
 	// Custom session-id header: name is user-configured, value is THIS run's
 	// session id (norma stashes it on the context via transcript.WithSessionID).
 	// Stable across a session's turns and distinct across sessions — exactly what
@@ -416,7 +424,66 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)}}, nil
+	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), extraBody: extraBodyFromEnv()}}, nil
+}
+
+// extraBodyFromEnv parses ARTEX_LLM_EXTRA_BODY (a JSON object) once per client.
+// Its top-level keys are merged into every JSON POST body the provider sends,
+// without overwriting keys the SDK already set. Used to pin a hosted router's
+// upstream, e.g. OpenRouter {"provider":{"order":["DeepInfra"],"allow_fallbacks":false}}.
+// Invalid JSON is logged and ignored (never silently half-applied).
+func extraBodyFromEnv() map[string]json.RawMessage {
+	raw := strings.TrimSpace(os.Getenv("ARTEX_LLM_EXTRA_BODY"))
+	if raw == "" {
+		return nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		log.Printf("[llm] ARTEX_LLM_EXTRA_BODY ignored: not a JSON object: %v", err)
+		return nil
+	}
+	return m
+}
+
+// mergeExtraBody rewrites a JSON request body to include extra top-level keys.
+// Non-JSON or non-object bodies are passed through untouched.
+func mergeExtraBody(req *http.Request, extra map[string]json.RawMessage) {
+	if len(extra) == 0 || req.Body == nil || req.Method != http.MethodPost {
+		return
+	}
+	body, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	restore := func(b []byte) {
+		req.Body = io.NopCloser(bytes.NewReader(b))
+		req.ContentLength = int64(len(b))
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
+	}
+	if err != nil {
+		restore(body)
+		return
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(body, &obj) != nil || obj == nil {
+		restore(body)
+		return
+	}
+	changed := false
+	for k, v := range extra {
+		if _, ok := obj[k]; !ok {
+			obj[k] = v
+			changed = true
+		}
+	}
+	if !changed {
+		restore(body)
+		return
+	}
+	nb, err := json.Marshal(obj)
+	if err != nil {
+		restore(body)
+		return
+	}
+	restore(nb)
 }
 
 // logTestConnection prints the raw HTTP status code(s) and response body of a
