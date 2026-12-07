@@ -446,6 +446,12 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if v, ok, _ := pg.GetSetting(settingGlobalProxy); ok {
 		m.globalProxy = strings.TrimSpace(v)
 	}
+	// U28: a deploy can pin the egress in its compose file (ARTEX_GLOBAL_PROXY) so
+	// the documented deployment and the running one cannot drift; an explicit
+	// setting still wins.
+	if m.globalProxy == "" {
+		m.globalProxy = strings.TrimSpace(os.Getenv("ARTEX_GLOBAL_PROXY"))
+	}
 	if m.traffic != nil {
 		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
 			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
