@@ -109,6 +109,7 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 				f.Request.Header.Set("User-Agent", ua)
 			}
 		}
+		injectRequiredHeaders(host, f.Request.Header.Set)
 	}
 }
 
