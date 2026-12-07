@@ -1685,7 +1685,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			PoCReplay       *pocOutcome `json:"poc_replay,omitempty"`
 			PoCNote         string      `json:"poc_note,omitempty"`
 		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
-		if len(a.PoC) > 0 && string(a.PoC) != "null" {
+		if recorded.DuplicateOf > 0 {
+			result.PoCNote = fmt.Sprintf("DUPLICATE: same route and class as finding %d of this task; this row is marked duplicate. Strengthen finding %d (submit_poc on it if it has none) instead of re-reporting.", recorded.DuplicateOf, recorded.DuplicateOf)
+		} else if len(a.PoC) > 0 && string(a.PoC) != "null" {
 			if out, perr := t.runPoC(ctx, recorded.FindingID, a.PoC); perr != nil {
 				result.PoCNote = "POC NOT ACCEPTED: " + perr.Error() + " -- fix it and call submit_poc(finding_id, bundle)"
 			} else {
