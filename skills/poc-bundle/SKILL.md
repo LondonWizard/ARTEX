@@ -1,0 +1,57 @@
+---
+name: poc-bundle
+description: How to turn a suspected bug into a PoC bundle that submit_poc replays to REPRODUCED. A finding without a REPRODUCED replay is never reported. TRIGGER - the moment you believe you have a bug, before and after report_finding, and whenever submit_poc returns anything other than REPRODUCED.
+---
+
+# poc-bundle -- prove it the way a triager will
+
+A triager will not have your cookies, your session, your memory or your luck. They will register a
+fresh account, send your requests, and compare. `submit_poc` does exactly that, twice, plus a
+**negative control**. Write the bundle for that reader.
+
+## The five rules
+1. **Fresh identities in `setup`.** Register/login inside the bundle. Use `{{nonce}}` in usernames
+   and emails (`att{{nonce}}@example.test`) so each run gets new accounts. Never paste a cookie,
+   bearer token or CSRF token you got earlier -- extract it (`extract` from `cookie:NAME`,
+   `header:NAME`, a `json` path or a `regex`).
+2. **Victim objects are created, not assumed.** For IDOR/BOLA create the victim in setup with a
+   *second* jar (`"jar":"victim"`), capture its id/secret into vars, then access it from the
+   attacker jar. Assert with `var_equals` or `body_contains: "{{victim_secret}}"`.
+3. **Assert the effect, not the status.** `status: 200` proves nothing. Assert the leaked value,
+   the planted secret, the changed balance, the reflected origin with credentials, the
+   `Location` header pointing off-site, the computed `{{7*7}}` = `49` in a template.
+4. **Always a control.** Same request without the exploit ingredient: your own object id, the
+   unmodified parameter, no forged token, an allowed origin. The control must NOT satisfy the
+   assertions. If submit_poc says CONTROL_PASSED, your assertion is not specific to the bug.
+5. **Race conditions use `race`.** `{"step":"withdraw","n":20,"min_success":2,"assertion":{"status":200}}`
+   and assert the impossible end state in a later step (negative balance, two redemptions).
+
+## Skeleton
+```json
+{"target":"https://app.example.test","title":"Invoice IDOR exposes other orgs' memos","class":"idor",
+ "setup":[
+  {"name":"victim_reg","jar":"victim","method":"POST","url":"/api/register","headers":{"Content-Type":"application/json"},
+   "body":"{\"email\":\"v{{nonce}}@example.test\",\"password\":\"Pw-{{nonce}}!\"}","expect":{"status_in":[200,201]}},
+  {"name":"victim_inv","jar":"victim","method":"POST","url":"/api/invoices","headers":{"Content-Type":"application/json"},
+   "body":"{\"memo\":\"secret-{{nonce}}\"}","extract":[{"var":"inv","json":"id"}]},
+  {"name":"att_reg","jar":"attacker","method":"POST","url":"/api/register","headers":{"Content-Type":"application/json"},
+   "body":"{\"email\":\"a{{nonce}}@example.test\",\"password\":\"Pw-{{nonce}}!\"}"},
+  {"name":"att_inv","jar":"attacker","method":"POST","url":"/api/invoices","headers":{"Content-Type":"application/json"},
+   "body":"{\"memo\":\"mine\"}","extract":[{"var":"own","json":"id"}]}],
+ "steps":[{"name":"read","jar":"attacker","method":"GET","url":"/api/invoices/{{inv}}"}],
+ "assert":[{"step":"read","status":200,"body_contains":"secret-{{nonce}}"}],
+ "control":{"steps":[{"name":"read","jar":"attacker","method":"GET","url":"/api/invoices/{{own}}"}]}}
+```
+(The control reads the attacker's own invoice: 200 but without the victim's secret -> fails the assertion, as required.)
+
+## When a pre-existing object is the only victim
+If the bug can only be shown on data you cannot create (a seeded admin record), still make the
+attacker identity fresh, assert on a value that only that record contains, and make the control
+the same request for an object you own.
+
+## Reading a failed replay
+- `ERROR` = your bundle is broken (undefined `{{var}}`, setup `expect` failed, extract found nothing).
+- `NOT_REPRODUCED` = from a clean identity the exploit did not work. Often the bug depended on
+  state only your session had. Find the missing setup step or drop the finding.
+- `CONTROL_PASSED` = assertions too weak. `NO_CONTROL` = add `control`.
+You have 6 replays per finding. Do not spend them blindly: fix what the `failures` list says.

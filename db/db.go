@@ -226,6 +226,11 @@ ON CONFLICT (name) DO NOTHING`,
 // that MCP is enabled/configured.
 var builtinSkillVisibility = map[string][]string{
 	"api-recon": {"auto", "pentest", "worker"},
+	// overhaul: the reproducibility contract and the method are bound by default,
+	// not left as optional reading (audit item 12: pentest-method 32 uses / 303 tasks).
+	"poc-bundle":     {"pentest", "worker", "planner", "mainagent"},
+	"pentest-method": {"pentest", "worker", "planner"},
+	"toolbelt":       {"pentest", "worker"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
