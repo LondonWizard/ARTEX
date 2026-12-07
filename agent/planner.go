@@ -407,6 +407,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	p.compactor.OnPlannerRound(ctx, ts)
 	tsx := NewToolSet(ts, "planner")
 	tsx.SetFindingRecorder(p.findingRecorder)
+	tsx.SetReplay(p.proxyAddr, p.proxyCACert)
 	// Record the route snapshot once per planning round, before the model acts,
 	// so the next round can reason about information gain rather than elapsed
 	// retries. Identical route information increments the streak.

@@ -1,0 +1,218 @@
+package agent
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/bcyw/artex/db"
+	"github.com/bcyw/artex/replay"
+)
+
+// maxPoCAttempts bounds how many replays one finding may consume; a bundle that
+// cannot be made to reproduce in this many tries is not a reportable bug.
+const maxPoCAttempts = 6
+
+// pocRule is appended to the report_finding description and is the contract
+// every hunter works under (U3).
+const pocRule = "\n\nREPRODUCIBILITY RULE (U3): a finding is NEVER reported until a machine replay of its PoC bundle " +
+	"returns REPRODUCED. Pass `poc` here, or call submit_poc(finding_id, bundle) right after. The bundle must " +
+	"(1) create or log into FRESH identities in `setup` (no copied cookies/tokens from your session), (2) list the exploit " +
+	"`steps`, (3) `assert` what proves the bug (prefer leaked data/flag text, json_equals, var_equals over bare status codes), " +
+	"(4) include a negative `control` (same request without the exploit ingredient) that must NOT satisfy the assertions. " +
+	"Until then the finding stays `pending` and is invisible to reports."
+
+var pocBundleSchema = map[string]any{
+	"type":        "object",
+	"description": "PoC bundle: {target, title, class, vars?, setup:[step], steps:[step], assert:[assertion], control:{steps:[step]}, runs?, race?}. step={name, method, url (absolute or /path), headers?, body?, jar?, no_redirect?, extract?:[{var, from?: body|status|header:X|cookie:X, json?: 'a.b.0', regex?}], expect?:assertion}. assertion={step?, status?, status_in?, body_contains?, body_not_contains?, body_regex?, header_contains?:{H:v}, json_equals?:{path:v}, var_equals?:{varA:varB}}. Templates: {{var}}, {{nonce}} (per-run, use for fresh usernames/emails), {{rand}}, {{unix}}, {{json:var}}. race={step, n, min_success, assertion, attempts?}.",
+}
+
+// SetReplay configures how submit_poc reaches targets: the recording proxy (so
+// replays obey the scope gate, egress and header policy and are captured as
+// verification traffic) and its MITM CA file.
+func (t *ToolSet) SetReplay(proxy, caPath string) { t.replayProxy, t.replayCA = proxy, caPath }
+
+func (t *ToolSet) replayOptions() replay.Options {
+	opt := replay.Options{Proxy: t.replayProxy, StepTimeout: 30 * time.Second}
+	if t.replayCA != "" {
+		if pem, err := os.ReadFile(t.replayCA); err == nil {
+			opt.CACertPEM = pem
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_REQUIRED_HEADERS")); raw != "" {
+		var h map[string]string
+		if json.Unmarshal([]byte(raw), &h) == nil {
+			opt.ExtraHeaders = h
+		}
+	}
+	if ua := strings.TrimSpace(os.Getenv("ARTEX_REPLAY_UA")); ua != "" {
+		opt.UserAgent = ua
+	}
+	return opt
+}
+
+// pocOutcome is what the hunter sees: enough to fix a failing bundle, not a dump.
+type pocOutcome struct {
+	FindingID  int64    `json:"finding_id"`
+	Verdict    string   `json:"verdict"`
+	Reason     string   `json:"reason"`
+	Promoted   bool     `json:"promoted_to_confirmed"`
+	ReceiptID  int64    `json:"receipt_id"`
+	Attempts   int      `json:"attempts_used"`
+	AttemptMax int      `json:"attempts_max"`
+	Failures   []string `json:"failures,omitempty"`
+	Trace      []string `json:"trace,omitempty"`
+	Next       string   `json:"next"`
+}
+
+func (t *ToolSet) runPoC(ctx context.Context, findingID int64, bundleRaw json.RawMessage) (*pocOutcome, error) {
+	if t.ts == nil {
+		return nil, fmt.Errorf("submit_poc needs a task context")
+	}
+	d := t.ts.DB()
+	var taskID int64
+	var status string
+	if err := d.QueryRowContext(ctx, `SELECT COALESCE(task_id,0), status FROM findings WHERE id=$1`, findingID).Scan(&taskID, &status); err != nil {
+		return nil, fmt.Errorf("finding %d not found", findingID)
+	}
+	if t.taskID > 0 && taskID > 0 && taskID != t.taskID {
+		return nil, fmt.Errorf("finding %d belongs to another task", findingID)
+	}
+	n, err := d.ReplayAttempts(ctx, findingID)
+	if err != nil {
+		return nil, err
+	}
+	if n >= maxPoCAttempts {
+		return nil, fmt.Errorf("finding %d already used %d/%d replay attempts; if it still does not reproduce it is not reportable -- record_fact what you learned instead", findingID, n, maxPoCAttempts)
+	}
+	b, err := replay.Parse(bundleRaw)
+	if err != nil {
+		return nil, err
+	}
+	canon, _ := json.Marshal(b)
+	sum := sha256.Sum256(canon)
+	sha := hex.EncodeToString(sum[:])
+	if err := d.SavePoC(ctx, findingID, canon, sha, t.worker); err != nil {
+		return nil, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
+	opt := t.replayOptions()
+	res := replay.Run(rctx, b, opt)
+	full, _ := json.Marshal(res)
+	ctlFailed := res.Control != nil && !res.Control.Pass && res.Control.Error == ""
+	rc := db.ReplayReceipt{FindingID: findingID, BundleSHA: sha, Verdict: string(res.Verdict), Reason: res.Reason,
+		FreshIdentity: res.FreshJars, Runs: len(res.Runs), ControlFailed: ctlFailed, Egress: res.EgressProxy,
+		Replayer: "artex/" + t.worker, Result: string(full)}
+	id, promoted, err := d.AddReplayReceipt(ctx, rc)
+	if err != nil {
+		return nil, err
+	}
+	out := &pocOutcome{FindingID: findingID, Verdict: string(res.Verdict), Reason: res.Reason, Promoted: promoted,
+		ReceiptID: id, Attempts: n + 1, AttemptMax: maxPoCAttempts}
+	for _, r := range res.Runs {
+		for _, a := range r.Asserts {
+			if !a.Pass {
+				out.Failures = append(out.Failures, fmt.Sprintf("run %d assert %d: %s", r.Run, a.Index, a.Detail))
+			}
+		}
+		if r.Error != "" {
+			out.Failures = append(out.Failures, fmt.Sprintf("run %d error: %s", r.Run, r.Error))
+		}
+	}
+	if res.Control != nil && res.Control.Pass {
+		out.Failures = append(out.Failures, "control satisfied every assertion: tighten the assertions to the exploit-specific effect (e.g. the other user's data/flag, a var_equals against the victim value)")
+	}
+	trace := res.Runs
+	if res.Control != nil {
+		trace = append(trace, *res.Control)
+	}
+	for _, r := range trace {
+		for _, ex := range r.Exchanges {
+			if len(out.Trace) >= 24 {
+				break
+			}
+			line := fmt.Sprintf("[%s run%d] %s %s -> %d %s", ex.Phase, r.Run, ex.Method, clipStr(ex.URL, 120), ex.Status, clipStr(strings.ReplaceAll(ex.BodyHead, "\n", " "), 160))
+			if ex.Error != "" {
+				line += " ERR " + ex.Error
+			}
+			out.Trace = append(out.Trace, line)
+		}
+	}
+	switch res.Verdict {
+	case replay.Reproduced:
+		out.Next = "done: the finding is confirmed and reportable; do not resubmit"
+	case replay.NoControl:
+		out.Next = "add a negative control (control.steps) and resubmit"
+	case replay.ControlPassed:
+		out.Next = "assertions do not isolate the bug; make them exploit-specific and resubmit"
+	case replay.Errored:
+		out.Next = "fix the bundle (transport/setup/template error above) and resubmit"
+	default:
+		out.Next = "the exploit did not reproduce from a fresh identity; fix setup/steps or, if it only worked with your own session state, it is not a reportable bug"
+	}
+	_ = status
+	return out, nil
+}
+
+func clipStr(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
+
+func (t *ToolSet) submitPoCTool() actool.CoreTool {
+	return writeTool("submit_poc",
+		"Attach a machine-replayable PoC bundle to a finding and replay it NOW from fresh identities through the recording proxy (scope gate + egress apply). "+
+			"REPRODUCED (all runs pass, negative control fails) promotes the finding to confirmed = reportable. Any other verdict returns the failing assertions and a trace so you can fix the bundle and resubmit "+
+			fmt.Sprintf("(max %d attempts per finding).", maxPoCAttempts),
+		obj(map[string]any{
+			"finding_id": idp("finding_id returned by report_finding"),
+			"bundle":     pocBundleSchema,
+		}, "finding_id", "bundle"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				FindingID json.RawMessage `json:"finding_id"`
+				Bundle    json.RawMessage `json:"bundle"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			out, err := t.runPoC(ctx, pid(a.FindingID), a.Bundle)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			raw, _ := json.MarshalIndent(out, "", " ")
+			return actool.Text(string(raw)), nil
+		})
+}
+
+func (t *ToolSet) pocStatusTool() actool.CoreTool {
+	return readTool("poc_status", "Show a finding's stored PoC bundle hash and latest replay verdict.",
+		obj(map[string]any{"finding_id": idp("finding id")}, "finding_id"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				FindingID json.RawMessage `json:"finding_id"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if t.ts == nil {
+				return actool.Errorf("needs task context"), nil
+			}
+			id := pid(a.FindingID)
+			_, sha, _ := t.ts.DB().GetPoC(ctx, id)
+			r, _ := t.ts.DB().LatestReplayReceipt(ctx, id)
+			n, _ := t.ts.DB().ReplayAttempts(ctx, id)
+			raw, _ := json.Marshal(map[string]any{"finding_id": id, "bundle_sha": sha, "latest": r, "attempts": n, "attempts_max": maxPoCAttempts})
+			return actool.Text(string(raw)), nil
+		})
+}

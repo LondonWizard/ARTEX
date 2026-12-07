@@ -487,6 +487,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx := NewToolSet(ts, name)
 	tsx.runInfo = ri
 	tsx.SetFindingRecorder(w.findingRecorder)
+	tsx.SetReplay(w.proxyAddr, w.proxyCACert)
 	tsx.SetReferenceVerifier(w.referenceVerifier)
 	tsx.SetTaskID(taskID)
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)

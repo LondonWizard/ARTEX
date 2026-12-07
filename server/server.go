@@ -2274,6 +2274,10 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		// 避免出现状态已改而推送事件丢失的窗口。事件登记失败不影响状态更新，
 		// 所以只记日志、不向调用方报错。
 		from, found, notified, err := s.m.pg.SetFindingStatusWithNotify(r.Context(), id, *body.Status)
+		if errors.Is(err, db.ErrNotReproduced) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
