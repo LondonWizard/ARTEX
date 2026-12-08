@@ -82,3 +82,22 @@ func TestNoteIdleKicksPlannerRateLimited(t *testing.T) {
 	default:
 	}
 }
+
+func TestStallWatchAbortsChattyRunWithoutToolProgress(t *testing.T) {
+	e := &Engine{}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	w := e.startStallWatch("chatty", 500*time.Millisecond, cancel, nil)
+	defer w.close()
+	deadline := time.After(10 * time.Second)
+	for ctx.Err() == nil {
+		select {
+		case <-deadline:
+			t.Fatal("chatty run without tool progress was never aborted")
+		case <-time.After(100 * time.Millisecond):
+			w.beat() // thoughts keep streaming, no tool calls
+		}
+	}
+	if !errors.Is(context.Cause(ctx), errWorkStalled) {
+		t.Fatal(context.Cause(ctx))
+	}
+}

@@ -34,6 +34,7 @@ const (
 
 type stallWatch struct {
 	last     atomic.Int64 // unix nanos of last activity
+	progress atomic.Int64 // unix nanos of last tool call/result (R7: liveness is not progress)
 	lastDB   atomic.Int64 // unix nanos of last DB heartbeat
 	stalled  atomic.Bool
 	stopOnce sync.Once
@@ -41,6 +42,17 @@ type stallWatch struct {
 }
 
 func (w *stallWatch) beat() { w.last.Store(time.Now().UnixNano()) }
+
+// progressed marks real work (a tool call or its result), which also counts as liveness.
+func (w *stallWatch) progressed() {
+	now := time.Now().UnixNano()
+	w.last.Store(now)
+	w.progress.Store(now)
+}
+
+func (w *stallWatch) sinceProgress() time.Duration {
+	return time.Since(time.Unix(0, w.progress.Load()))
+}
 
 func (w *stallWatch) idle() time.Duration { return time.Since(time.Unix(0, w.last.Load())) }
 
@@ -70,7 +82,7 @@ func (e *Engine) stallAfter() time.Duration {
 // out-of-process observer can tell a live run from an orphan.
 func (e *Engine) startStallWatch(label string, after time.Duration, cancel context.CancelCauseFunc, heartbeat func()) *stallWatch {
 	w := &stallWatch{stop: make(chan struct{})}
-	w.beat()
+	w.progressed()
 	if after <= 0 {
 		return w
 	}
@@ -96,6 +108,13 @@ func (e *Engine) startStallWatch(label string, after time.Duration, cancel conte
 				if idle := w.idle(); idle >= after {
 					w.stalled.Store(true)
 					log.Printf("[watchdog] %s: no activity for %s (limit %s) -- aborting run", label, idle.Round(time.Second), after)
+					cancel(errWorkStalled)
+					return
+				}
+				// R7: streaming thoughts without ever calling a tool is liveness, not progress.
+				if sp := w.sinceProgress(); sp >= 2*after {
+					w.stalled.Store(true)
+					log.Printf("[watchdog] %s: no tool progress for %s (limit %s) despite activity -- aborting run", label, sp.Round(time.Second), 2*after)
 					cancel(errWorkStalled)
 					return
 				}

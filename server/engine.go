@@ -1065,7 +1065,11 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	var loopAbort func(error)
 	emit := func(r db.Activity) {
 		if wd != nil {
-			wd.beat()
+			if r.Kind == "tool_use" || r.Kind == "tool_result" {
+				wd.progressed()
+			} else {
+				wd.beat()
+			}
 		}
 		if r.Kind == "tool_use" {
 			switch n := lg.observe(r.Tool, r.Summary); n {
