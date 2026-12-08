@@ -29,6 +29,12 @@ type Bundle struct {
 	// Vars are initial template variables. "{{rand}}" style built-ins are
 	// available without declaring them (see template.go).
 	Vars map[string]string `json:"vars,omitempty"`
+	// Derive computes variables at replay time from other variables, using a
+	// closed set of pure functions (hashes, HMAC, base64/url, JWT-HS256,
+	// itsdangerous sign). It is how a forged/signed credential is REBUILT from a
+	// freshly-extracted key or id rather than pasted as a stale literal. Each
+	// result is a {{name}} usable in any step/assertion. See derive.go.
+	Derive []Derived `json:"derive,omitempty"`
 	// Setup builds the fresh identities the proof needs (register, login, create
 	// the victim object). Its extractions feed Steps. Setup is run in every run.
 	Setup []Step `json:"setup,omitempty"`
@@ -295,6 +301,28 @@ func (b *Bundle) Validate() error {
 		}
 		if b.Trials.PValueMax < 0 || b.Trials.PValueMax > 0.5 {
 			errs = append(errs, "trials.p_value_max must be in [0,0.5] (0 = default 0.01)")
+		}
+	}
+	dnames := map[string]bool{}
+	for i, d := range b.Derive {
+		if d.Name == "" {
+			errs = append(errs, fmt.Sprintf("derive[%d]: name required", i))
+		}
+		if dnames[d.Name] {
+			errs = append(errs, fmt.Sprintf("derive[%d]: duplicate name %q", i, d.Name))
+		}
+		dnames[d.Name] = true
+		spec, ok := deriveFns[d.Fn]
+		if !ok {
+			errs = append(errs, fmt.Sprintf("derive[%d] %q: unknown fn %q (allowed: %s)", i, d.Name, d.Fn, deriveFnNames()))
+			continue
+		}
+		max := spec.maxArgs
+		if max == 0 {
+			max = spec.minArgs
+		}
+		if len(d.Args) < spec.minArgs || len(d.Args) > max {
+			errs = append(errs, fmt.Sprintf("derive[%d] %q: fn %q wants %s (%d..%d args), got %d", i, d.Name, d.Fn, spec.argInfo, spec.minArgs, max, len(d.Args)))
 		}
 	}
 	if b.Runs == 0 {

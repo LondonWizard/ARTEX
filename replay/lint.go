@@ -60,7 +60,7 @@ func (b *Bundle) Lint() []string {
 			lk := strings.ToLower(k)
 			if lk == "cookie" || lk == "authorization" || strings.Contains(lk, "token") || strings.Contains(lk, "api-key") || strings.Contains(lk, "session") {
 				if credLiteral.MatchString(v) {
-					warns = append(warns, fmt.Sprintf("step %s header %s carries a literal credential; if it came from your own session a fresh triager cannot reproduce -- log in/register in setup and extract it into a {{var}} (a deliberately forged token is fine: say so in the finding)", st.Name, k))
+					warns = append(warns, fmt.Sprintf("step %s header %s carries a literal credential; if it came from your own session a fresh triager cannot reproduce -- log in/register in setup and extract it into a {{var}}, or REBUILD it at replay time with a `derive` entry (jwt-hs256 / hmac-* / itsdangerous / base64) from a key or id you extract, so a forged/signed token is recomputed from fresh state rather than pasted stale", st.Name, k))
 				}
 			}
 		}
@@ -76,6 +76,21 @@ func (b *Bundle) Lint() []string {
 			}
 		}
 		created += st.Body + "\n"
+	}
+	// A hardcoded JWT is almost always a token forged offline from a leaked key
+	// (or lifted from the hunter's own session); either way a fresh triager's
+	// replay sees it as stale. Rebuild it with derive/jwt-hs256 from an extracted
+	// secret. Very specific shape (eyJ... . ... . ...) to stay low-noise.
+	for _, st := range b.lintSteps() {
+		for _, field := range append([]string{st.URL, st.Body}, headerValues(st)...) {
+			if strings.Contains(field, "{{") {
+				continue
+			}
+			if m := jwtLiteral.FindString(field); m != "" {
+				warns = append(warns, fmt.Sprintf("step %s carries a literal JWT %s; if it was forged offline from a leaked signing key a fresh triager cannot reuse it -- extract the key/claims and rebuild the token with a `derive` {fn:\"jwt-hs256\", args:[\"{{key}}\", \"{{payload}}\"]} so it is signed at replay time", st.Name, clipTok(m)))
+				break
+			}
+		}
 	}
 	if b.Control == nil && b.Trials == nil {
 		warns = append(warns, "no negative control: the replay can never return REPRODUCED")
@@ -94,6 +109,25 @@ var (
 )
 
 var credLiteral = regexp.MustCompile(`[A-Za-z0-9_\-\.=%+/]{16,}`)
+
+// jwtLiteral matches a standard-header JWT (base64url of {"...). Three dot-joined
+// base64url runs starting eyJ -- specific enough that a false positive is rare.
+var jwtLiteral = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b`)
+
+func headerValues(s Step) []string {
+	out := make([]string, 0, len(s.Headers))
+	for _, v := range s.Headers {
+		out = append(out, v)
+	}
+	return out
+}
+
+func clipTok(s string) string {
+	if len(s) <= 24 {
+		return s
+	}
+	return s[:24] + "..."
+}
 
 // lintSteps is every request the bundle issues, including the trials arms.
 func (b *Bundle) lintSteps() []Step {

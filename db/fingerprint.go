@@ -54,13 +54,22 @@ func RouteTemplate(raw string) string {
 	return out
 }
 
+// VulnClassNormalizer folds a raw vulnclass label to a canonical family key
+// before it is fingerprinted. The model emits the class in any language or
+// spelling (leg 3: labels came out in Chinese and varied per finding), so the
+// SAME bug on the SAME route was fingerprinted differently and never deduped.
+// The agent package wires this to its hot-loaded standard-file folder at init
+// (agent.SrcFoldVulnClass); db must not import agent (cycle), so the default is
+// the identity -- db-only callers and the scorer keep the raw behaviour.
+var VulnClassNormalizer = func(s string) string { return s }
+
 // FindingFingerprint = sha256(route template | vulnerability family)[:16].
 // Same route + same class from the same task = the same bug reported again.
 func FindingFingerprint(route, vulnclass string) string {
 	if route == "" {
 		return ""
 	}
-	fam := strings.ToLower(strings.TrimSpace(vulnclass))
+	fam := strings.ToLower(strings.TrimSpace(VulnClassNormalizer(vulnclass)))
 	sum := sha256.Sum256([]byte(route + "|" + fam))
 	return hex.EncodeToString(sum[:])[:16]
 }

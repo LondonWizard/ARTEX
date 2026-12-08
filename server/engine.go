@@ -822,10 +822,14 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		t.Notify() // already running — just nudge a planning round
 		return
 	}
-	rt := e.registerTaskRoutines(ctx, t.ID, 1+workers)
+	rt := e.registerTaskRoutines(ctx, t.ID, 2+workers)
 	e.deleteMu.RUnlock()
 	e.touch(t.ID)
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
+	// Host-side unlinked-route discovery (leg-4 item 1): one pass per in-scope
+	// host once its linked surface is mapped, feeding live routes back as assets
+	// the planner covers. No-ops unless capture is on and discovery is enabled.
+	runTaskRoutine(rt, func(loopCtx context.Context) { e.discoveryLoop(loopCtx, t) })
 	for i := 0; i < workers; i++ {
 		name := fmt.Sprintf("work#%d", i+1)
 		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })

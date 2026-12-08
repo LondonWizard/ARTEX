@@ -224,6 +224,10 @@ func runOnce(ctx context.Context, b *Bundle, steps []Step, phase string, opt Opt
 	}
 	st.vars["run"] = strconv.Itoa(n)
 	st.vars["nonce"] = randHex(6) // stable within a run, fresh across runs
+	if err := applyDerivations(st, b.Derive); err != nil {
+		rr.Error = err.Error()
+		return rr
+	}
 	for _, s := range b.Setup {
 		ex, c, err := doPolled(ctx, b, s, "setup", st, opt, tr)
 		rr.Exchanges = append(rr.Exchanges, ex...)
@@ -333,36 +337,80 @@ func race(ctx context.Context, b *Bundle, s Step, st *runState, opt Options, tr 
 // predicate's job. The whole-replay Verdict is Reproduced only on oracle
 // CONFIRMED, so every downstream caller (gate, Skeptic, exporter) is unchanged.
 func runTrials(ctx context.Context, b *Bundle, opt Options, tr *http.Transport, res *Result) {
-	// One establishing pass: setup (fresh identities) + ordered steps + extracts.
-	est := runEstablish(ctx, b, opt, tr)
-	res.Runs = []RunResult{est.RunResult}
-	if est.Error != "" {
-		res.Verdict, res.Reason = Errored, "establish: "+est.Error
-		return
-	}
-	st := est.state
-
 	tp := b.Trials
-	// Pre-create the jars both arms use so concurrent sends never write the jar map.
-	ensureJar(st, tp.Marker.Jar)
-	ensureJar(st, tp.Control.Jar)
+	minSucc := tp.MinSuccess
+	if minSucc <= 0 {
+		minSucc = 1
+	}
+	// Leg-4 item 3: a true-but-underpowered probabilistic finding (the marker
+	// fires, the control stays clean, but at the bundle's N the separation does
+	// not clear p). Leg 3 lost one such race (independent replay 5/20 vs 0/20).
+	// Before calling it NOT_REPRODUCED, rerun the WHOLE trials block (fresh
+	// identities included) at a larger, bounded N. We only escalate when the
+	// signal is real-but-weak: marker >= MinSuccess and the control is sound
+	// (its upper-bound rate stays below the oracle's MaxControlRate, so p0<0.5);
+	// a flaky or coin-flip control is never rescued by more trials.
+	const maxControlRate = 0.5 // mirrors oracle.TrialParams default; a sound control's p0 is below it
+	schedule := trialEscalation(tp.N)
 
-	mWins, mEx := trialArm(ctx, b, tp.Marker, tp.N, tp.Concurrent, st, opt, tr)
-	cWins, cEx := trialArm(ctx, b, tp.Control, tp.N, false, st, opt, tr)
+	var (
+		est   establishResult
+		mEx   []Exchange
+		cEx   []Exchange
+		mWins int
+		cWins int
+		usedN int
+		v     oracle.Verdict
+		p0    float64
+		pval  float64
+		why   []string
+		escal int
+	)
+	for attempt, n := range schedule {
+		est = runEstablish(ctx, b, opt, tr)
+		if est.Error != "" {
+			res.Runs = []RunResult{est.RunResult}
+			res.Verdict, res.Reason = Errored, "establish: "+est.Error
+			return
+		}
+		st := est.state
+		// Pre-create the jars both arms use so concurrent sends never write the jar map.
+		ensureJar(st, tp.Marker.Jar)
+		ensureJar(st, tp.Control.Jar)
 
-	// Keep the trace lean: the establishing exchanges plus a sample of each arm.
+		mWins, mEx = trialArm(ctx, b, tp.Marker, n, tp.Concurrent, st, opt, tr)
+		cWins, cEx = trialArm(ctx, b, tp.Control, n, false, st, opt, tr)
+		usedN = n
+
+		v, p0, pval, why = oracle.TrialSeparation(mWins, n, cWins, n, oracle.TrialParams{
+			MinSuccess: tp.MinSuccess, PValueMax: tp.PValueMax,
+		})
+		// Escalate only on a real-but-underpowered miss, and only if a larger N remains.
+		underpowered := v == oracle.Inconclusive && mWins >= minSucc && p0 < maxControlRate
+		if underpowered && attempt < len(schedule)-1 {
+			escal++
+			if ctx.Err() != nil { // out of time: stop escalating, decide on what we have
+				break
+			}
+			continue
+		}
+		break
+	}
+
+	// Trace: the final attempt's establishing exchanges plus a sample of each arm.
+	res.Runs = []RunResult{est.RunResult}
 	res.Runs[0].Exchanges = append(res.Runs[0].Exchanges, sampleTrialExchanges("marker", mEx)...)
 	control := RunResult{Run: 0, Exchanges: sampleTrialExchanges("control", cEx)}
 	res.Control = &control
 
-	v, p0, pval, why := oracle.TrialSeparation(mWins, tp.N, cWins, tp.N, oracle.TrialParams{
-		MinSuccess: tp.MinSuccess, PValueMax: tp.PValueMax,
-	})
 	res.Trial = &TrialResult{
-		Predicate: oracle.TrialPredicateVersion, N: tp.N, Concurrent: tp.Concurrent,
+		Predicate: oracle.TrialPredicateVersion, N: usedN, Concurrent: tp.Concurrent,
 		MarkerWins: mWins, ControlWins: cWins, ControlRateHigh: p0, PValue: pval, OracleVerdict: string(v),
 	}
-	reason := fmt.Sprintf("trials[%s]: marker %d/%d, control %d/%d; %s", oracle.TrialPredicateVersion, mWins, tp.N, cWins, tp.N, strings.Join(why, "; "))
+	reason := fmt.Sprintf("trials[%s]: marker %d/%d, control %d/%d; %s", oracle.TrialPredicateVersion, mWins, usedN, cWins, usedN, strings.Join(why, "; "))
+	if escal > 0 {
+		reason += fmt.Sprintf(" [n escalated %d->%d over %d rerun(s)]", tp.N, usedN, escal)
+	}
 	switch v {
 	case oracle.Confirmed:
 		control.Pass = false // the control arm did NOT separate -> acts as the failed negative control
@@ -370,7 +418,7 @@ func runTrials(ctx context.Context, b *Bundle, opt Options, tr *http.Transport, 
 	case oracle.Inconclusive:
 		// The control arm is itself a coin flip, or the marker did not separate:
 		// treat a high-rate control like a passed negative control (not isolated).
-		if cWins*2 >= tp.N {
+		if cWins*2 >= usedN {
 			control.Pass = true
 			res.Verdict, res.Reason = ControlPassed, reason
 		} else {
@@ -381,6 +429,22 @@ func runTrials(ctx context.Context, b *Bundle, opt Options, tr *http.Transport, 
 	default:
 		res.Verdict, res.Reason = NotReproduced, reason
 	}
+}
+
+// trialEscalation is the bounded N schedule for the trials replay-power rerun:
+// the bundle's N, then 2x and 4x, each capped at the schema maximum (200) and
+// strictly increasing. So N=20 -> [20,40,80]; N=100 -> [100,200]; N=200 -> [200].
+func trialEscalation(n int) []int {
+	out := []int{n}
+	for _, m := range []int{n * 2, n * 4} {
+		if m > 200 {
+			m = 200
+		}
+		if m > out[len(out)-1] {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // runEstablish runs Setup + Steps once and returns the run plus its final state
@@ -396,6 +460,10 @@ func runEstablish(ctx context.Context, b *Bundle, opt Options, tr *http.Transpor
 	}
 	st.vars["run"] = "1"
 	st.vars["nonce"] = randHex(6)
+	if err := applyDerivations(st, b.Derive); err != nil {
+		rr.Error = err.Error()
+		return establishResult{rr, st}
+	}
 	for _, s := range b.Setup {
 		ex, c, err := doPolled(ctx, b, s, "setup", st, opt, tr)
 		rr.Exchanges = append(rr.Exchanges, ex...)
@@ -663,6 +731,13 @@ func do(ctx context.Context, b *Bundle, s Step, phase string, st *runState, opt 
 				return ex, c, fmt.Errorf("extract %s: %w", e.Var, err)
 			}
 			st.vars[e.Var] = v
+		}
+		// Recompute replay-time derivations now that this step's extracts are in
+		// scope, so a later step/assertion can use a {{derived}} value built from
+		// them. A deterministic derive error aborts the run (bundle defect).
+		if err := applyDerivations(st, b.Derive); err != nil {
+			ex.Error = err.Error()
+			return ex, c, err
 		}
 	}
 	return ex, c, nil
