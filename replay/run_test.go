@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -206,5 +207,37 @@ func TestWatchHitsFullBody(t *testing.T) {
 	}
 	if len(res.WatchHits["steps"]) != 1 || res.WatchHits["steps"][0] != "HCN{T-1}" || len(res.WatchHits["control"]) != 0 {
 		t.Fatalf("watch hits %+v", res.WatchHits)
+	}
+}
+
+func TestPollWaitsForOutOfBandEvidence(t *testing.T) {
+	var hits atomic.Int64
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/trigger":
+			go func() { time.Sleep(400 * time.Millisecond); hits.Add(1) }()
+			fmt.Fprint(w, "queued")
+		case "/bin":
+			fmt.Fprintf(w, `{"count":%d}`, hits.Load())
+		default:
+			fmt.Fprint(w, "x")
+		}
+	}))
+	defer s.Close()
+	b := &Bundle{Target: s.URL,
+		Steps:   []Step{{Name: "t", Method: "GET", URL: "/trigger"}, {Name: "bin", Method: "GET", URL: "/bin", Expect: &Assertion{BodyRegex: `"count":[1-9]`}, Poll: &Poll{Attempts: 20, IntervalMS: 100}}},
+		Assert:  []Assertion{{Step: "bin", BodyRegex: `"count":[1-9]`}},
+		Control: &Control{Steps: []Step{{Name: "bin", Method: "GET", URL: "/nothing"}}}, Runs: 1}
+	if err := b.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	res := Run(context.Background(), b, Options{})
+	if res.Verdict != Reproduced {
+		t.Fatalf("%s: %s %+v", res.Verdict, res.Reason, res.Runs)
+	}
+	bad := *b
+	bad.Steps = []Step{{Name: "x", Method: "GET", URL: "/", Poll: &Poll{Attempts: 1000, IntervalMS: 1000}}}
+	if bad.Validate() == nil {
+		t.Fatal("unbounded poll / poll without expect must be rejected")
 	}
 }

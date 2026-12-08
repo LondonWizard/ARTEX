@@ -204,8 +204,8 @@ func runOnce(ctx context.Context, b *Bundle, steps []Step, phase string, opt Opt
 	st.vars["run"] = strconv.Itoa(n)
 	st.vars["nonce"] = randHex(6) // stable within a run, fresh across runs
 	for _, s := range b.Setup {
-		ex, c, err := do(ctx, b, s, "setup", st, opt, tr)
-		rr.Exchanges = append(rr.Exchanges, ex)
+		ex, c, err := doPolled(ctx, b, s, "setup", st, opt, tr)
+		rr.Exchanges = append(rr.Exchanges, ex...)
 		if err != nil {
 			rr.Error = fmt.Sprintf("setup %s: %v", s.Name, err)
 			return rr
@@ -224,8 +224,8 @@ func runOnce(ctx context.Context, b *Bundle, steps []Step, phase string, opt Opt
 			rr.RaceWins = wins
 			continue
 		}
-		ex, c, err := do(ctx, b, s, phase, st, opt, tr)
-		rr.Exchanges = append(rr.Exchanges, ex)
+		ex, c, err := doPolled(ctx, b, s, phase, st, opt, tr)
+		rr.Exchanges = append(rr.Exchanges, ex...)
 		if err != nil {
 			rr.Error = fmt.Sprintf("%s %s: %v", phase, s.Name, err)
 			return rr
@@ -301,6 +301,41 @@ func race(ctx context.Context, b *Bundle, s Step, st *runState, opt Options, tr 
 		}
 	}
 	return best, all
+}
+
+// doPolled sends a step once, or -- with Poll -- until its Expect holds.
+func doPolled(ctx context.Context, b *Bundle, s Step, phase string, st *runState, opt Options, tr *http.Transport) ([]Exchange, *captured, error) {
+	if s.Poll == nil || s.Expect == nil {
+		ex, c, err := do(ctx, b, s, phase, st, opt, tr)
+		return []Exchange{ex}, c, err
+	}
+	var exs []Exchange
+	var last *captured
+	for i := 0; i < s.Poll.Attempts; i++ {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return exs, last, ctx.Err()
+			case <-time.After(time.Duration(s.Poll.IntervalMS) * time.Millisecond):
+			}
+		}
+		ex, c, err := do(ctx, b, s, phase, st, opt, tr)
+		if i == 0 || err != nil || i == s.Poll.Attempts-1 {
+			exs = append(exs, ex) // keep the trace short: first, errors, last
+		}
+		if err != nil {
+			return exs, c, err
+		}
+		last = c
+		if ok, _ := evalOne(*s.Expect, c, st); ok {
+			if i > 0 {
+				ex.Step = fmt.Sprintf("%s (poll %d/%d)", s.Name, i+1, s.Poll.Attempts)
+				exs = append(exs, ex)
+			}
+			return exs, c, nil
+		}
+	}
+	return exs, last, nil
 }
 
 func do(ctx context.Context, b *Bundle, s Step, phase string, st *runState, opt Options, tr *http.Transport) (Exchange, *captured, error) {

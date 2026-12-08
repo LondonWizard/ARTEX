@@ -34,7 +34,7 @@ const pocRule = "\n\nREPRODUCIBILITY RULE (U3): a finding is NEVER reported unti
 
 var pocBundleSchema = map[string]any{
 	"type":        "object",
-	"description": "PoC bundle: {target, title, class, vars?, setup:[step], steps:[step], assert:[assertion], control:{steps:[step]}, runs?, race?}. step={name, method, url (absolute or /path), headers?, body?, jar?, no_redirect?, extract?:[{var, from?: body|status|header:X|cookie:X, json?: 'a.b.0', regex?}], expect?:assertion}. assertion={step?, status?, status_in?, body_contains?, body_not_contains?, body_regex?, header_contains?:{H:v}, json_equals?:{path:v}, var_equals?:{varA:varB}}. Templates: {{var}}, {{nonce}} (per-run, use for fresh usernames/emails), {{rand}}, {{unix}}, {{json:var}}. race={step, n, min_success, assertion, attempts?}.",
+	"description": "PoC bundle: {target, title, class, vars?, setup:[step], steps:[step], assert:[assertion], control:{steps:[step]}, runs?, race?}. step={name, method, url (absolute or /path), headers?, body?, jar?, no_redirect?, extract?:[{var, from?: body|status|header:X|cookie:X, json?: 'a.b.0', regex?}], expect?:assertion, poll?:{attempts, interval_ms} (re-send until expect holds, max 5 min total: use it to wait for out-of-band evidence such as a request-bin hit or a bot visit)}. assertion={step?, status?, status_in?, body_contains?, body_not_contains?, body_regex?, header_contains?:{H:v}, json_equals?:{path:v}, var_equals?:{varA:varB}}. Templates: {{var}}, {{nonce}} (per-run, use for fresh usernames/emails), {{rand}}, {{unix}}, {{json:var}}. race={step, n, min_success, assertion, attempts?}.",
 }
 
 // SetReplay configures how submit_poc reaches targets: the recording proxy (so

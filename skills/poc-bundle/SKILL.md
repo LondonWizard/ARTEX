@@ -30,6 +30,16 @@ fresh account, send your requests, and compare. `submit_poc` does exactly that, 
 6. **Race conditions use `race`.** `{"step":"withdraw","n":20,"min_success":2,"assertion":{"status":200}}`
    and assert the impossible end state in a later step (negative balance, two redemptions).
 
+## Out-of-band and delayed effects (XSS executed by staff, SSRF callbacks, bots, async jobs)
+Do not stop at "the payload is stored". Prove the effect: make the payload call your request bin with a
+per-run id (`/ingest/{{nonce}}`), then add a step that reads the bin with `expect` + `poll`:
+```json
+{"name":"oob","method":"GET","url":"https://<request-bin-host>/api/requests?bin={{nonce}}",
+ "expect":{"body_contains":"\"count\":1"}, "poll":{"attempts":30,"interval_ms":5000}}
+```
+and assert on what arrived (the stolen cookie name, the internal URL fetched). The control uses a payload
+that does not execute, so its bin stays empty.
+
 ## Skeleton
 ```json
 {"target":"https://app.example.test","title":"Invoice IDOR exposes other orgs' memos","class":"idor",

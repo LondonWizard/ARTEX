@@ -64,6 +64,16 @@ type Step struct {
 	// Expect is an optional per-step sanity check (e.g. setup login must 200).
 	// A failed Expect aborts the run as ERROR (not as "not reproduced").
 	Expect *Assertion `json:"expect,omitempty"`
+	// Poll re-sends this step until Expect (required) holds, for out-of-band
+	// evidence that arrives later: a request-bin hit, a bot that visits a link, an
+	// async job. Bounded: attempts x interval <= 5 minutes.
+	Poll *Poll `json:"poll,omitempty"`
+}
+
+// Poll bounds a re-sent step.
+type Poll struct {
+	Attempts   int `json:"attempts"`
+	IntervalMS int `json:"interval_ms"`
 }
 
 // Extract pulls a value out of a response into a variable.
@@ -148,6 +158,14 @@ func (b *Bundle) Validate() error {
 	}
 	names := map[string]bool{}
 	check := func(where string, s Step) {
+		if s.Poll != nil {
+			if s.Expect == nil {
+				errs = append(errs, fmt.Sprintf("%s/%s: poll needs expect (the condition to wait for)", where, s.Name))
+			}
+			if s.Poll.Attempts < 1 || s.Poll.IntervalMS < 100 || s.Poll.Attempts*s.Poll.IntervalMS > 300000 {
+				errs = append(errs, fmt.Sprintf("%s/%s: poll must have attempts>=1, interval_ms>=100, attempts*interval_ms<=300000", where, s.Name))
+			}
+		}
 		if s.Name == "" {
 			errs = append(errs, where+": step without name")
 		}
