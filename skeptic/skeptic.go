@@ -25,6 +25,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/bcyw/artex/internal/envsecret"
 )
 
 // Input is what the Skeptic sees.
@@ -46,10 +48,10 @@ type Verdict struct {
 func Enabled() bool { return strings.TrimSpace(os.Getenv("ARTEX_SKEPTIC_MODEL")) != "" }
 
 func env(k, def string) string {
-	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+	if v := strings.TrimSpace(envsecret.Get(k)); v != "" {
 		return v
 	}
-	return strings.TrimSpace(os.Getenv(def))
+	return strings.TrimSpace(envsecret.Get(def))
 }
 
 const system = `You are an independent, sceptical triager for a vulnerability disclosure program. ` +

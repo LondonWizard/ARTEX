@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/bcyw/artex/internal/envsecret"
 	"log"
 	"os"
 	"strings"
@@ -48,7 +49,7 @@ func (t *ToolSet) replayOptions() replay.Options {
 			opt.CACertPEM = pem
 		}
 	}
-	if raw := strings.TrimSpace(os.Getenv("ARTEX_REQUIRED_HEADERS")); raw != "" {
+	if raw := strings.TrimSpace(envsecret.Get("ARTEX_REQUIRED_HEADERS")); raw != "" {
 		var h map[string]string
 		if json.Unmarshal([]byte(raw), &h) == nil {
 			opt.ExtraHeaders = h

@@ -9,8 +9,8 @@ package agent
 
 import (
 	"bytes"
-	"encoding/json"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -21,12 +21,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bcyw/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/bcyw/artex/internal/envsecret"
+	"github.com/bcyw/artex/llmrec"
 )
 
 // Config describes the LLM backend resolved from the environment.
@@ -145,8 +146,8 @@ func compactionConfig(windowTokens int) *compaction.Config {
 //	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials
 func FromEnv() (Config, bool) {
 	prov := os.Getenv("ARTEX_LLM_PROVIDER")
-	anthKey := os.Getenv("ANTHROPIC_API_KEY")
-	oaiKey := os.Getenv("OPENAI_API_KEY")
+	anthKey := envsecret.Get("ANTHROPIC_API_KEY")
+	oaiKey := envsecret.Get("OPENAI_API_KEY")
 
 	if prov == "" {
 		switch {

@@ -7,6 +7,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"github.com/bcyw/artex/internal/envsecret"
 	"log"
 	"net/http"
 	"os"
@@ -47,6 +48,8 @@ func printBanner(addr string) {
 // whether to relaunch us (see selfupdate.ExitRestart) — so the body has to live
 // in a function that can *return* rather than os.Exit past its own defers.
 func main() {
+	// Secrets leave the process environment before anything can spawn a shell.
+	envsecret.Scrub()
 	os.Exit(run())
 }
 

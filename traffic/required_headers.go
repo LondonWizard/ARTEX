@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"encoding/json"
+	"github.com/bcyw/artex/internal/envsecret"
 	"log"
 	"os"
 	"strings"
@@ -28,7 +29,7 @@ var (
 
 func loadRequiredHeaders() requiredHeaders {
 	reqHdrOnce.Do(func() {
-		raw := strings.TrimSpace(os.Getenv("ARTEX_REQUIRED_HEADERS"))
+		raw := strings.TrimSpace(envsecret.Get("ARTEX_REQUIRED_HEADERS"))
 		if raw == "" {
 			return
 		}
