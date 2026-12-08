@@ -69,3 +69,27 @@ func TestSanitizeContentPartsFillsMissingText(t *testing.T) {
 		t.Fatal("non-text parts must be left alone")
 	}
 }
+
+func TestSanitizeEmptyStringToolContent(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &got)
+	}))
+	defer srv.Close()
+	c, _ := quotaAwareHTTPClient("", "")
+	body := `{"messages":[{"role":"assistant","content":"","tool_calls":[{"id":"1"}]},{"role":"tool","tool_call_id":"1","content":""},{"role":"user","content":"hi"}]}`
+	req, _ := http.NewRequest(http.MethodPost, srv.URL, bytes.NewReader([]byte(body)))
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	msgs := got["messages"].([]any)
+	if msgs[0].(map[string]any)["content"] != "" {
+		t.Fatal("assistant content must be left alone")
+	}
+	if msgs[1].(map[string]any)["content"] != "(empty output)" || msgs[2].(map[string]any)["content"] != "hi" {
+		t.Fatalf("%v", msgs)
+	}
+}

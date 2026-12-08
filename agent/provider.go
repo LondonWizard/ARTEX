@@ -598,6 +598,18 @@ func sanitizeContentParts(req *http.Request) {
 	fixed := 0
 	for _, m := range msgs {
 		mm, _ := m.(map[string]any)
+		if mm == nil {
+			continue
+		}
+		// An empty STRING content on a tool/user message (a silent command's output)
+		// is expanded by the router into a text part with no text -> 400 upstream.
+		if str, isStr := mm["content"].(string); isStr {
+			if role, _ := mm["role"].(string); (role == "tool" || role == "user") && strings.TrimSpace(str) == "" {
+				mm["content"] = "(empty output)"
+				fixed++
+			}
+			continue
+		}
 		parts, ok := mm["content"].([]any)
 		if !ok {
 			continue
