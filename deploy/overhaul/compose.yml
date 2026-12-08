@@ -17,7 +17,7 @@ services:
     environment:
       UPSTREAM: ${ARTEX_EGRESS_UPSTREAM:-192.168.50.50:13128}
     command: ["/bin/sh", "-c", "socat TCP-LISTEN:3128,fork,reuseaddr TCP:$${UPSTREAM} & socat TCP-LISTEN:8787,fork,reuseaddr TCP:artex:8787 & wait"]
-    ports: ["127.0.0.1:18787:8787"]
+    ports: ["127.0.0.1:${ARTEX_UI_PORT:-18787}:8787"]
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
