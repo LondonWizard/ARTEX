@@ -75,8 +75,10 @@ type pocOutcome struct {
 	Attempts   int              `json:"attempts_used"`
 	AttemptMax int              `json:"attempts_max"`
 	Failures   []string         `json:"failures,omitempty"`
-	Trace      []string         `json:"trace,omitempty"`
-	Next       string           `json:"next"`
+	// Lint lists brittleness warnings (R2) even when the replay passed.
+	Lint  []string `json:"lint,omitempty"`
+	Trace []string `json:"trace,omitempty"`
+	Next  string   `json:"next"`
 }
 
 func (t *ToolSet) runPoC(ctx context.Context, findingID int64, bundleRaw json.RawMessage) (*pocOutcome, error) {
@@ -148,6 +150,7 @@ FROM findings f LEFT JOIN finding_report_sections s ON s.finding_id=f.id WHERE f
 	}
 	out := &pocOutcome{FindingID: findingID, Verdict: string(res.Verdict), Reason: res.Reason, Promoted: promoted,
 		ReceiptID: id, Attempts: n + 1, AttemptMax: maxPoCAttempts}
+	out.Lint = b.Lint()
 	if review != nil {
 		_ = d.SaveReview(ctx, findingID, id, "skeptic/"+review.Model, review.Real, review.Severity, review.Reason)
 		out.Skeptic = review

@@ -42,6 +42,9 @@ func main() {
 	case "validate":
 		fmt.Printf("valid: %q, %d setup, %d steps, %d assertions, control=%v, runs=%d\n",
 			b.Title, len(b.Setup), len(b.Steps), len(b.Assert), b.Control != nil, b.Runs)
+		for _, w := range b.Lint() {
+			fmt.Println("  lint:", w)
+		}
 		os.Exit(0)
 	case "run":
 	default:

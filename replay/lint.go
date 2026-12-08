@@ -1,0 +1,68 @@
+package replay
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+// Lint returns non-fatal warnings about properties that make a bundle brittle
+// for an independent replayer (R2, from the first range run: a race bundle that
+// asserted one seeded account's exact balance "-5249999" reproduced for the
+// hunter and failed for the independent scorer once that balance had moved).
+//
+// Rule: a literal in an assertion that is (a) a number of 4+ digits or a long
+// hex/uuid-like token and (b) appears nowhere in the bundle's own requests or
+// vars is assumed to be pre-existing shared state. Assert a relation instead
+// (extract it in setup and use var_equals / {{var}}, or a body_regex shape).
+func (b *Bundle) Lint() []string {
+	var warns []string
+	produced := b.producedText()
+	check := func(where, lit string) {
+		if lit == "" || strings.Contains(lit, "{{") {
+			return
+		}
+		for _, tok := range stateLiteral.FindAllString(lit, -1) {
+			if !strings.Contains(produced, tok) {
+				warns = append(warns, fmt.Sprintf("%s asserts literal %q that this bundle never sends or creates; if it is existing account/object state the replay breaks when that state changes -- derive it in setup (extract -> {{var}} / var_equals) or assert its shape with body_regex", where, tok))
+			}
+		}
+	}
+	all := append([]Assertion{}, b.Assert...)
+	if b.Race != nil {
+		all = append(all, b.Race.Assertion)
+	}
+	for i, a := range all {
+		w := fmt.Sprintf("assert[%d]", i)
+		check(w, a.BodyContains)
+		for _, v := range a.JSONEquals {
+			check(w, v)
+		}
+		for _, v := range a.HeaderContains {
+			check(w, v)
+		}
+	}
+	if b.Control == nil {
+		warns = append(warns, "no negative control: the replay can never return REPRODUCED")
+	}
+	if len(b.Setup) == 0 {
+		warns = append(warns, "no setup: the proof relies on pre-existing accounts/objects; a triager starting fresh may not reproduce it -- create identities and victim objects in setup")
+	}
+	return warns
+}
+
+var stateLiteral = regexp.MustCompile(`-?\b\d{4,}\b|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
+
+func (b *Bundle) producedText() string {
+	var sb strings.Builder
+	for _, v := range b.Vars {
+		sb.WriteString(v + "\n")
+	}
+	for _, s := range append(append([]Step{}, b.Setup...), b.Steps...) {
+		sb.WriteString(s.URL + "\n" + s.Body + "\n")
+		for _, h := range s.Headers {
+			sb.WriteString(h + "\n")
+		}
+	}
+	return sb.String()
+}
