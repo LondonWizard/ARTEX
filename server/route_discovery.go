@@ -246,7 +246,13 @@ func (e *Engine) discoveryClient() *http.Client {
 	if addr == "" {
 		return nil
 	}
-	pu, err := url.Parse("http://" + addr)
+	// ProxyAddr may be returned either bare ("127.0.0.1:8788") or with a scheme
+	// ("http://127.0.0.1:8788"); only add http:// when it is missing, else the
+	// doubled scheme makes Go try to resolve a host literally named "http".
+	if !strings.Contains(addr, "://") {
+		addr = "http://" + addr
+	}
+	pu, err := url.Parse(addr)
 	if err != nil {
 		return nil
 	}
