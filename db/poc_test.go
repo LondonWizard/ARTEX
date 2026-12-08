@@ -120,7 +120,7 @@ func TestRecordReplayOracleSignsAndConfirmsPrimitive(t *testing.T) {
 		t.Fatalf("oid=%d err=%v", oid, err)
 	}
 	var n int
-	_ = d.QueryRow(`SELECT COUNT(*) FROM oracle_receipts`).Scan(&n)
+	_ = d.QueryRow(`SELECT COUNT(*) FROM oracle_receipts WHERE finding_id=$1 AND verdict='CONFIRMED' AND negative_control_passed=1`, fid).Scan(&n)
 	if n != 1 {
 		t.Fatalf("receipts %d", n)
 	}
