@@ -47,6 +47,8 @@ type Planner struct {
 	// dispatch it step-by-step over rounds instead of front-loading it in parallel.
 	todoMu sync.Mutex
 	todos  map[int64]*actool.TodoStore
+	// capacityFn returns the task's pool size (overhaul: idle-capacity hint).
+	capacityFn func() int
 }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
@@ -54,6 +56,33 @@ func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, 
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
+
+// SetWorkerCapacity tells the planner how many pool workers its task has, so each
+// round can see idle capacity (overhaul: a single planner feeding N workers was
+// the throughput ceiling -- 4 of 6 workers idle in the first range run).
+func (p *Planner) SetWorkerCapacity(fn func() int) { p.capacityFn = fn }
+
+// capacityLine renders "workers N, running R, open O -> up to K new intents".
+func (p *Planner) capacityLine(ts *db.ExplorationStore) string {
+	if p.capacityFn == nil || ts == nil {
+		return ""
+	}
+	n := p.capacityFn()
+	if n <= 0 {
+		return ""
+	}
+	var open, running int
+	_ = ts.DB().QueryRow(`SELECT COALESCE(SUM(state='open'),0), COALESCE(SUM(state='running'),0) FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent'`, ts.ID()).Scan(&open, &running)
+	free := n - running - open
+	if free <= 0 {
+		return fmt.Sprintf("\n\n【容量 / capacity】workers %d, running %d, open %d: the frontier already covers every worker; add intents only for clearly better directions.", n, running, open)
+	}
+	k := free + 2
+	if k > 12 {
+		k = 12
+	}
+	return fmt.Sprintf("\n\n【容量 / capacity】workers %d, running %d, open %d -> %d worker(s) are IDLE. If the goal is not met and evidence-backed, materially different directions exist, submit up to %d new intents this round so idle capacity is used (still no duplicates, still respect route budgets and constraints).", n, running, open, free, k)
+}
 
 // SetCompactor wires the cold-node compactor (cold-digest §7). Called each
 // planner wake-up to advance the round counter, maintain cold stamps, and
@@ -513,7 +542,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			lead = "本轮是**定时巡检（心跳到点）**，当前没有 open 或 running 意图。先核对目标与已有证据；仅在有前置可达、未停止且预算内的新方向时派发，否则允许 0 意图并记录具体阻塞或停止原因："
 		}
 	}
-	input := lead + situational + "\n\n据态势判定目标：只有已有证据真正满足目标时才用 prove_goal。无在跑意图不代表必须补派；依据实际证据、前置条件、路线停止与预算决定派发或等待。受阻、有效停止或预算耗尽时可产出 0 意图，说明未完成目标与所缺条件，不伪称达成。" +
+	input := lead + situational + p.capacityLine(ts) + "\n\n据态势判定目标：只有已有证据真正满足目标时才用 prove_goal。无在跑意图不代表必须补派；依据实际证据、前置条件、路线停止与预算决定派发或等待。受阻、有效停止或预算耗尽时可产出 0 意图，说明未完成目标与所缺条件，不伪称达成。" +
 		renderPlannerTodos(opts.Todos.List())
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
