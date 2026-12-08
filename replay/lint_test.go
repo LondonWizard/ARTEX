@@ -44,3 +44,18 @@ func TestLintFlagsPastedSessionCredentials(t *testing.T) {
 		t.Fatalf("want only the pasted cookie flagged, got %v", w)
 	}
 }
+
+func TestLintFlagsLoginToUnregisteredAccount(t *testing.T) {
+	b := &Bundle{Target: "https://x.test",
+		Setup: []Step{
+			{Name: "reg", Method: "POST", URL: "/register", Body: `{"email":"a{{nonce}}@example.test","password":"P-{{nonce}}"}`},
+			{Name: "victim_login", Method: "POST", URL: "/api/login", Body: `{"email":"victim77@example.test","password":"Passw0rd!"}`},
+		},
+		Steps:   []Step{{Name: "a", Method: "GET", URL: "/me"}},
+		Assert:  []Assertion{{Step: "a", Status: 200}},
+		Control: &Control{Steps: []Step{{Name: "a", Method: "GET", URL: "/"}}}}
+	w := b.Lint()
+	if len(w) != 1 || !strings.Contains(w[0], "victim77@example.test") {
+		t.Fatalf("want the unregistered login flagged, got %v", w)
+	}
+}

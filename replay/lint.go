@@ -62,6 +62,18 @@ func (b *Bundle) Lint() []string {
 			}
 		}
 	}
+	// U5: logging into an account this bundle never created (run 1, F4: a "victim" the hunter had
+	// registered earlier in the run -> 401 for everyone else after a reset).
+	created := ""
+	for _, st := range append(append([]Step{}, b.Setup...), b.Steps...) {
+		body := strings.ToLower(st.Body)
+		if strings.Contains(body, "password") && !strings.Contains(st.Body, "{{") {
+			if m := emailLiteral.FindString(st.Body); m != "" && !strings.Contains(created, m) && loginish.MatchString(strings.ToLower(st.URL+" "+st.Name)) {
+				warns = append(warns, fmt.Sprintf("step %s logs in as %s, an account this bundle never registers; a triager starting fresh does not have it -- register it in setup with {{nonce}} (or state that it is a seeded/demo account the program provides)", st.Name, m))
+			}
+		}
+		created += st.Body + "\n"
+	}
 	if b.Control == nil {
 		warns = append(warns, "no negative control: the replay can never return REPRODUCED")
 	}
@@ -72,6 +84,11 @@ func (b *Bundle) Lint() []string {
 }
 
 var stateLiteral = regexp.MustCompile(`-?\b\d{4,}\b|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b|\b[0-9a-fA-F]{16,}\b`)
+
+var (
+	emailLiteral = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	loginish     = regexp.MustCompile(`login|signin|sign-in|session|auth|token`)
+)
 
 var credLiteral = regexp.MustCompile(`[A-Za-z0-9_\-\.=%+/]{16,}`)
 
