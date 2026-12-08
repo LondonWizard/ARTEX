@@ -93,6 +93,8 @@ type Engine struct {
 	lastAct  sync.Map // taskID -> int64 unix, last planner/worker activity (heartbeat)
 	// stallCounts: intentID -> *atomic.Int64, watchdog aborts per intent (U12).
 	stallCounts sync.Map
+	// idleKicks: taskID -> *atomic.Int64 unix-nanos of the last idle planner wake (U12b).
+	idleKicks sync.Map
 	llmCalls sync.Map // taskID -> *int64, actual planner/worker/main-agent LLM calls
 	paused   sync.Map // taskID -> bool, user-paused (planner + workers idle but loops alive)
 	deleting sync.Map // taskID -> bool, delete barrier (no new task-owned writes)
@@ -1016,6 +1018,9 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 		}
 		claimed := e.runWorkerStep(ctx, t, name, worker)
 		e.decInflight(t.ID)
+		if !claimed {
+			e.noteIdle(t, name) // U12b: idle capacity wakes the planner
+		}
 		if !claimed && sleepCtx(ctx, 800*time.Millisecond) {
 			return
 		}

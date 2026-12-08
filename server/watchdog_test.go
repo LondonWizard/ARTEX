@@ -58,3 +58,27 @@ func TestNoteStallCounts(t *testing.T) {
 		t.Fatal("per-intent stall counting broken")
 	}
 }
+
+func TestNoteIdleKicksPlannerRateLimited(t *testing.T) {
+	e := &Engine{}
+	task := &Task{ID: "t1", notify: make(chan struct{}, 1)}
+	e.noteIdle(task, "w1") // first idle poll: arms, does not kick
+	select {
+	case <-task.notify:
+		t.Fatal("first idle poll must not kick")
+	default:
+	}
+	e.idleKicks.Store("t1", func() *atomic.Int64 { a := new(atomic.Int64); a.Store(time.Now().Add(-2 * defaultIdleKick).UnixNano()); return a }())
+	e.noteIdle(task, "w1")
+	select {
+	case <-task.notify:
+	default:
+		t.Fatal("idle worker did not wake the planner")
+	}
+	e.noteIdle(task, "w2") // within the window: no second kick
+	select {
+	case <-task.notify:
+		t.Fatal("kick not rate-limited")
+	default:
+	}
+}

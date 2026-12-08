@@ -126,3 +126,47 @@ func (e *Engine) ReclaimOrphanIntents() {
 		log.Printf("[watchdog] reopened %d intent(s) left running by a previous process", n)
 	}
 }
+
+// U12b anti-idle: a worker that finds nothing to claim used to sleep 800 ms and
+// poll again until the planner's next edge or its 10-minute heartbeat; measured
+// on the first range run, 4 of 6 workers sat idle with an empty frontier while
+// the planner reviewed. Now an idle worker wakes the planner, at most once per
+// idle_kick_seconds (default 90, 0 = off) per task.
+const defaultIdleKick = 90 * time.Second
+
+func (e *Engine) idleKickEvery() time.Duration {
+	if e == nil || e.m == nil || e.m.pg == nil {
+		return defaultIdleKick
+	}
+	v, ok, err := e.m.pg.GetSetting("idle_kick_seconds")
+	if err != nil || !ok || strings.TrimSpace(v) == "" {
+		return defaultIdleKick
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return defaultIdleKick
+	}
+	if n <= 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Second
+}
+
+// noteIdle is called when a pool worker found nothing claimable.
+func (e *Engine) noteIdle(t *Task, worker string) {
+	every := e.idleKickEvery()
+	if every <= 0 || t == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	v, _ := e.idleKicks.LoadOrStore(t.ID, new(atomic.Int64))
+	last := v.(*atomic.Int64)
+	prev := last.Load()
+	if time.Duration(now-prev) < every || !last.CompareAndSwap(prev, now) {
+		return
+	}
+	if prev != 0 { // the very first idle poll right after start is not news
+		log.Printf("[warden] task %s: worker %s idle with nothing claimable -- waking the planner", t.ID, worker)
+		t.Notify()
+	}
+}
