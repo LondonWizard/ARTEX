@@ -1641,6 +1641,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if entry, ok := catalog.lookup(vulnClass); ok {
 			vulnClass = entry.Name
 		}
+		if strings.TrimSpace(a.Name) == "" {
+			// The audit counted 69 untitled findings: a report needs a title. Derive
+			// one from the summary's first sentence rather than storing "".
+			a.Name = deriveFindingTitle(a.Summary, a.Description)
+		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: intentID, VulnClass: vulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs),
 			Description: a.Description, Impact: a.Impact, Remediation: a.Remediation, Session: a.Session}
 		// Auto-binding off: ignore the evidence params instead of rejecting the call.
@@ -2885,4 +2890,26 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
 	}
+}
+
+// deriveFindingTitle takes the first sentence of the summary (else description),
+// trimmed to 120 runes.
+func deriveFindingTitle(summary, description string) string {
+	src := strings.TrimSpace(summary)
+	if src == "" {
+		src = strings.TrimSpace(description)
+	}
+	for _, sep := range []string{"\n", ". ", "。", "；", "; "} {
+		if i := strings.Index(src, sep); i > 0 {
+			src = src[:i]
+		}
+	}
+	r := []rune(strings.TrimSpace(src))
+	if len(r) > 120 {
+		r = append(r[:117], []rune("...")...)
+	}
+	if len(r) == 0 {
+		return "Untitled finding"
+	}
+	return string(r)
 }
