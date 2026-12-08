@@ -32,3 +32,15 @@ func TestLintFlagsLongHexSecrets(t *testing.T) {
 		t.Fatalf("want assertion + extract flagged, got %v", w)
 	}
 }
+
+func TestLintFlagsPastedSessionCredentials(t *testing.T) {
+	b := &Bundle{Target: "https://x.test",
+		Setup:   []Step{{Name: "s", Method: "POST", URL: "/login"}},
+		Steps:   []Step{{Name: "a", Method: "GET", URL: "/me", Headers: map[string]string{"Cookie": "sid=8f2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d", "Authorization": "Bearer {{tok}}", "Accept": "application/json"}}},
+		Assert:  []Assertion{{Step: "a", Status: 200}},
+		Control: &Control{Steps: []Step{{Name: "a", Method: "GET", URL: "/"}}}}
+	w := b.Lint()
+	if len(w) != 1 || !strings.Contains(w[0], "Cookie") {
+		t.Fatalf("want only the pasted cookie flagged, got %v", w)
+	}
+}

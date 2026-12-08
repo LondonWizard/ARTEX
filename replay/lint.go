@@ -47,6 +47,21 @@ func (b *Bundle) Lint() []string {
 			check("step "+st.Name+" extract", e.Regex)
 		}
 	}
+	// U5: a credential pasted from the hunter's own session defeats fresh-identity
+	// replay -- the triager does not have that session.
+	for _, st := range append(append([]Step{}, b.Setup...), b.Steps...) {
+		for k, v := range st.Headers {
+			if strings.Contains(v, "{{") {
+				continue
+			}
+			lk := strings.ToLower(k)
+			if lk == "cookie" || lk == "authorization" || strings.Contains(lk, "token") || strings.Contains(lk, "api-key") || strings.Contains(lk, "session") {
+				if credLiteral.MatchString(v) {
+					warns = append(warns, fmt.Sprintf("step %s header %s carries a literal credential; if it came from your own session a fresh triager cannot reproduce -- log in/register in setup and extract it into a {{var}} (a deliberately forged token is fine: say so in the finding)", st.Name, k))
+				}
+			}
+		}
+	}
 	if b.Control == nil {
 		warns = append(warns, "no negative control: the replay can never return REPRODUCED")
 	}
@@ -57,6 +72,8 @@ func (b *Bundle) Lint() []string {
 }
 
 var stateLiteral = regexp.MustCompile(`-?\b\d{4,}\b|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b|\b[0-9a-fA-F]{16,}\b`)
+
+var credLiteral = regexp.MustCompile(`[A-Za-z0-9_\-\.=%+/]{16,}`)
 
 func (b *Bundle) producedText() string {
 	var sb strings.Builder
