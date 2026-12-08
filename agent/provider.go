@@ -341,9 +341,12 @@ type quotaAwareTransport struct {
 }
 
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if len(t.extraBody) > 0 && req.Method == http.MethodPost && req.Body != nil {
+	if req.Method == http.MethodPost && req.Body != nil {
 		req = req.Clone(req.Context()) // RoundTripper must not mutate the caller's request
-		mergeExtraBody(req, t.extraBody)
+		if len(t.extraBody) > 0 {
+			mergeExtraBody(req, t.extraBody)
+		}
+		sanitizeContentParts(req)
 	}
 	// Custom session-id header: name is user-configured, value is THIS run's
 	// session id (norma stashes it on the context via transcript.WithSessionID).
@@ -566,4 +569,59 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 		return lat, "", fmt.Errorf("模型无回复内容（请求已通，但未返回任何文本）")
 	}
 	return lat, reply, nil
+}
+
+// sanitizeContentParts repairs chat messages whose content array holds a
+// {"type":"text"} part without a string "text" (seen at scale: MCP/browser tool
+// results with non-text payloads). Strict providers reject the WHOLE request with
+// 400 "text content parts must carry a string text", and the worker's intent then
+// ends blocked -- 7 intents in the first 10 minutes of the scale run. The part
+// gets a placeholder instead. Bodies that are not chat JSON pass untouched.
+func sanitizeContentParts(req *http.Request) {
+	body, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	restore := func(b []byte) {
+		req.Body = io.NopCloser(bytes.NewReader(b))
+		req.ContentLength = int64(len(b))
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
+	}
+	if err != nil || !bytes.Contains(body, []byte(`"messages"`)) {
+		restore(body)
+		return
+	}
+	var obj map[string]any
+	if json.Unmarshal(body, &obj) != nil {
+		restore(body)
+		return
+	}
+	msgs, _ := obj["messages"].([]any)
+	fixed := 0
+	for _, m := range msgs {
+		mm, _ := m.(map[string]any)
+		parts, ok := mm["content"].([]any)
+		if !ok {
+			continue
+		}
+		for _, p := range parts {
+			pm, _ := p.(map[string]any)
+			if pm == nil || pm["type"] != "text" {
+				continue
+			}
+			if _, isStr := pm["text"].(string); !isStr {
+				pm["text"] = "(non-text tool output omitted)"
+				fixed++
+			}
+		}
+	}
+	if fixed == 0 {
+		restore(body)
+		return
+	}
+	nb, err := json.Marshal(obj)
+	if err != nil {
+		restore(body)
+		return
+	}
+	log.Printf("[llm] repaired %d text content part(s) without text before sending", fixed)
+	restore(nb)
 }

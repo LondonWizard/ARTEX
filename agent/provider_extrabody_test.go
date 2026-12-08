@@ -43,3 +43,29 @@ func TestExtraBodyInvalidIgnored(t *testing.T) {
 		t.Fatal("invalid JSON must be ignored")
 	}
 }
+
+func TestSanitizeContentPartsFillsMissingText(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &got)
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	t.Setenv("ARTEX_LLM_EXTRA_BODY", "")
+	c, _ := quotaAwareHTTPClient("", "")
+	body := `{"model":"m","messages":[{"role":"tool","content":[{"type":"text"},{"type":"text","text":"ok"},{"type":"image_url","image_url":{"url":"x"}}]}]}`
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/chat/completions", bytes.NewReader([]byte(body)))
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	parts := got["messages"].([]any)[0].(map[string]any)["content"].([]any)
+	if parts[0].(map[string]any)["text"] != "(non-text tool output omitted)" || parts[1].(map[string]any)["text"] != "ok" {
+		t.Fatalf("parts %v", parts)
+	}
+	if parts[2].(map[string]any)["type"] != "image_url" {
+		t.Fatal("non-text parts must be left alone")
+	}
+}
