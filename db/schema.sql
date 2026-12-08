@@ -1188,3 +1188,18 @@ CREATE TABLE IF NOT EXISTS bug_memory_confirmations (
     origin     TEXT NOT NULL DEFAULT '',   -- write-time origin binding: tool_output | oracle | finding
     updated_at DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
 );
+
+-- R12 crash/failure dead-letter queue. One row per intent that ever ended abnormally (worker error,
+-- watchdog stall, or a process restart while it was running). `failures` counts CONSECUTIVE abnormal
+-- ends and is cleared by a normal end (done/exhausted) or an explicit single rerun. At
+-- IntentDeadLetterAfter consecutive abnormal ends the intent is parked as blocked with a
+-- 'dead-letter:' reason: no automatic reclaim and no batch rerun ever picks it up again, and its
+-- transcript/graph writes are retained. Only an explicit single rerun (a named decision) revives it.
+CREATE TABLE IF NOT EXISTS intent_attempts (
+    node_id          INTEGER PRIMARY KEY REFERENCES exploration_nodes(id) ON DELETE CASCADE,
+    failures         INT  NOT NULL DEFAULT 0,
+    total_failures   INT  NOT NULL DEFAULT 0,
+    last_error       TEXT NOT NULL DEFAULT '',
+    dead_lettered_at DATETIME,
+    updated_at       DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
+);

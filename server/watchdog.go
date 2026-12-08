@@ -136,13 +136,14 @@ func (e *Engine) ReclaimOrphanIntents() {
 	if e == nil || e.m == nil || e.m.pg == nil {
 		return
 	}
-	res, err := e.m.pg.Exec(`UPDATE exploration_nodes SET state='open', owner='', updated_at=now() WHERE kind='intent' AND state='running'`)
+	// R12: the restart counts as one abnormal end per intent; a deterministic crasher is dead-lettered.
+	n, dead, err := e.m.pg.ReclaimRunningIntents(0)
 	if err != nil {
 		log.Printf("[watchdog] orphan reclaim failed: %v", err)
 		return
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		log.Printf("[watchdog] reopened %d intent(s) left running by a previous process", n)
+	if n > 0 || dead > 0 {
+		log.Printf("[watchdog] reopened %d intent(s) left running by a previous process; dead-lettered %d", n, dead)
 	}
 }
 

@@ -1248,6 +1248,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		if next == "blocked" {
 			_ = t.Store.SetIntentBlockedReason(intent.ID, "stalled")
 		}
+		if _, dl, _ := t.Store.NoteIntentFailure(intent.ID, "watchdog stall"); dl {
+			log.Printf("[dlq] task %s intent #%d dead-lettered after repeated abnormal ends (last: stall)", t.ID, intent.ID)
+		}
 		log.Printf("[watchdog] task %s intent #%d stalled (%d/%d) -> %s", t.ID, intent.ID, n, maxStallReclaims, next)
 		e.touch(t.ID)
 		t.Notify()
@@ -1284,6 +1287,16 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	} else {
 		if stateErr := transitionIntentState(t.Store, intent.ID, "running", state); stateErr != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 终态 %s 落库失败: %v", name, t.ID, intent.ID, state, stateErr)
+		}
+		// R12: count abnormal ends (an external LLM-quota outage is not the intent's fault and is not
+		// counted); a normal end clears the consecutive counter.
+		if state == "blocked" {
+			if n, dl, _ := t.Store.NoteIntentFailure(intent.ID, err.Error()); dl {
+				state = "blocked(dead-letter)"
+				log.Printf("[dlq] task %s intent #%d dead-lettered after %d consecutive abnormal ends: %v", t.ID, intent.ID, n, err)
+			}
+		} else {
+			_ = t.Store.NoteIntentSuccess(intent.ID)
 		}
 	}
 	log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)

@@ -660,8 +660,7 @@ func (t *ToolSet) supportedObservation(e map[string]any) string {
 		}
 	}
 	observation, _ := e["observation"].(map[string]any)
-	excerpt, _ := observation["excerpt"].(string)
-	if observation["state"] != "complete" || strings.TrimSpace(excerpt) == "" {
+	if observation["state"] != "complete" {
 		return ""
 	}
 	run := experimentRunInfo(e)
@@ -672,6 +671,16 @@ func (t *ToolSet) supportedObservation(e map[string]any) string {
 	verifier := &ToolSet{ts: t.ts, runInfo: run}
 	if verifier.validateExecutionBasis(e["execution_basis"]) != nil || verifier.validateExecutionBasis(observation["basis"]) != nil {
 		return ""
+	}
+	// record_fact's contract asks a complete observation for a BASIS only, never a separate excerpt; the
+	// validation just above re-derived basis.excerpt from the verified current-run activity (host-owned, not
+	// model-supplied). Use it when the model gave no observation.excerpt -- otherwise a complete, verified
+	// conclusion is refused and its intent is marked blocked (leg-3 measurement: 44/44 finalization blocks).
+	excerpt, _ := observation["excerpt"].(string)
+	if strings.TrimSpace(excerpt) == "" {
+		if basis, ok := observation["basis"].(map[string]any); ok {
+			excerpt, _ = basis["excerpt"].(string)
+		}
 	}
 	return strings.TrimSpace(excerpt)
 }
