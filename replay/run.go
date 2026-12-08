@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bcyw/artex/oracle"
 )
 
 // Verdict of a whole replay.
@@ -106,6 +108,21 @@ type Result struct {
 	// WatchHits maps phase ("steps", "setup", "control", "race") to the watched
 	// strings seen in that phase's response bodies.
 	WatchHits map[string][]string `json:"watch_hits,omitempty"`
+	// Trial carries the statistical predicate's arms and decision when the bundle
+	// used a Trials block (nil otherwise).
+	Trial *TrialResult `json:"trial,omitempty"`
+}
+
+// TrialResult records the two-arm statistical predicate (R1).
+type TrialResult struct {
+	Predicate       string  `json:"predicate"`         // oracle.TrialPredicateVersion
+	N               int     `json:"n"`                 // trials per arm
+	Concurrent      bool    `json:"concurrent"`        // marker arm fired concurrently
+	MarkerWins      int     `json:"marker_wins"`       // successful marker trials
+	ControlWins     int     `json:"control_wins"`      // successful control trials
+	ControlRateHigh float64 `json:"control_rate_high"` // upper 97.5% bound on the control rate
+	PValue          float64 `json:"p_value"`           // P(marker wins | control base rate)
+	OracleVerdict   string  `json:"oracle_verdict"`    // oracle.Verdict (CONFIRMED/NOT_REPRODUCED/INCONCLUSIVE/SKIPPED)
 }
 
 // Run executes the bundle: Runs independent runs (each with fresh jars and
@@ -136,6 +153,10 @@ func Run(ctx context.Context, b *Bundle, opt Options) *Result {
 	tr, err := transport(opt)
 	if err != nil {
 		res.Verdict, res.Reason = Errored, err.Error()
+		return res
+	}
+	if b.Trials != nil {
+		runTrials(ctx, b, opt, tr, res)
 		return res
 	}
 	runs := b.Runs
@@ -305,6 +326,205 @@ func race(ctx context.Context, b *Bundle, s Step, st *runState, opt Options, tr 
 	return best, all
 }
 
+// runTrials executes a statistical/differential predicate (R1): Setup + Steps
+// establish state, then the Marker and Control steps are each fired N times and
+// oracle.TrialSeparation decides whether the marker separates from the control
+// beyond chance. It never hand-rolls the success test -- that is the trusted
+// predicate's job. The whole-replay Verdict is Reproduced only on oracle
+// CONFIRMED, so every downstream caller (gate, Skeptic, exporter) is unchanged.
+func runTrials(ctx context.Context, b *Bundle, opt Options, tr *http.Transport, res *Result) {
+	// One establishing pass: setup (fresh identities) + ordered steps + extracts.
+	est := runEstablish(ctx, b, opt, tr)
+	res.Runs = []RunResult{est.RunResult}
+	if est.Error != "" {
+		res.Verdict, res.Reason = Errored, "establish: "+est.Error
+		return
+	}
+	st := est.state
+
+	tp := b.Trials
+	// Pre-create the jars both arms use so concurrent sends never write the jar map.
+	ensureJar(st, tp.Marker.Jar)
+	ensureJar(st, tp.Control.Jar)
+
+	mWins, mEx := trialArm(ctx, b, tp.Marker, tp.N, tp.Concurrent, st, opt, tr)
+	cWins, cEx := trialArm(ctx, b, tp.Control, tp.N, false, st, opt, tr)
+
+	// Keep the trace lean: the establishing exchanges plus a sample of each arm.
+	res.Runs[0].Exchanges = append(res.Runs[0].Exchanges, sampleTrialExchanges("marker", mEx)...)
+	control := RunResult{Run: 0, Exchanges: sampleTrialExchanges("control", cEx)}
+	res.Control = &control
+
+	v, p0, pval, why := oracle.TrialSeparation(mWins, tp.N, cWins, tp.N, oracle.TrialParams{
+		MinSuccess: tp.MinSuccess, PValueMax: tp.PValueMax,
+	})
+	res.Trial = &TrialResult{
+		Predicate: oracle.TrialPredicateVersion, N: tp.N, Concurrent: tp.Concurrent,
+		MarkerWins: mWins, ControlWins: cWins, ControlRateHigh: p0, PValue: pval, OracleVerdict: string(v),
+	}
+	reason := fmt.Sprintf("trials[%s]: marker %d/%d, control %d/%d; %s", oracle.TrialPredicateVersion, mWins, tp.N, cWins, tp.N, strings.Join(why, "; "))
+	switch v {
+	case oracle.Confirmed:
+		control.Pass = false // the control arm did NOT separate -> acts as the failed negative control
+		res.Verdict, res.Reason = Reproduced, reason
+	case oracle.Inconclusive:
+		// The control arm is itself a coin flip, or the marker did not separate:
+		// treat a high-rate control like a passed negative control (not isolated).
+		if cWins*2 >= tp.N {
+			control.Pass = true
+			res.Verdict, res.Reason = ControlPassed, reason
+		} else {
+			res.Verdict, res.Reason = NotReproduced, reason
+		}
+	case oracle.Skipped:
+		res.Verdict, res.Reason = Errored, reason
+	default:
+		res.Verdict, res.Reason = NotReproduced, reason
+	}
+}
+
+// runEstablish runs Setup + Steps once and returns the run plus its final state
+// (vars/jars) for the trial arms. It does not evaluate Bundle.Assert.
+func runEstablish(ctx context.Context, b *Bundle, opt Options, tr *http.Transport) establishResult {
+	rr := RunResult{Run: 1}
+	st := &runState{vars: map[string]string{}, jars: map[string]http.CookieJar{}, resp: map[string]*captured{}}
+	for k, v := range b.Vars {
+		st.vars[k] = v
+	}
+	for k, v := range opt.Vars {
+		st.vars[k] = v
+	}
+	st.vars["run"] = "1"
+	st.vars["nonce"] = randHex(6)
+	for _, s := range b.Setup {
+		ex, c, err := doPolled(ctx, b, s, "setup", st, opt, tr)
+		rr.Exchanges = append(rr.Exchanges, ex...)
+		if err != nil {
+			rr.Error = fmt.Sprintf("setup %s: %v", s.Name, err)
+			return establishResult{rr, st}
+		}
+		if s.Expect != nil {
+			if ok, d := evalOne(*s.Expect, c, st); !ok {
+				rr.Error = fmt.Sprintf("setup %s expectation failed: %s", s.Name, d)
+				return establishResult{rr, st}
+			}
+		}
+	}
+	for _, s := range b.Steps {
+		ex, c, err := doPolled(ctx, b, s, "steps", st, opt, tr)
+		rr.Exchanges = append(rr.Exchanges, ex...)
+		if err != nil {
+			rr.Error = fmt.Sprintf("steps %s: %v", s.Name, err)
+			return establishResult{rr, st}
+		}
+		if s.Expect != nil {
+			if ok, d := evalOne(*s.Expect, c, st); !ok {
+				rr.Error = fmt.Sprintf("step %s expect: %s", s.Name, d)
+				return establishResult{rr, st}
+			}
+		}
+	}
+	rr.Pass = true
+	return establishResult{rr, st}
+}
+
+type establishResult struct {
+	RunResult
+	state *runState
+}
+
+// trialArm fires step n times (concurrently if conc) and counts successes under
+// the trials success assertion. Each trial gets its own vars copy with {{trial}}
+// set, sharing the (pre-created) jars so a race acts on one session.
+func trialArm(ctx context.Context, b *Bundle, step Step, n int, conc bool, st *runState, opt Options, tr *http.Transport) (int, []Exchange) {
+	type outcome struct {
+		ex Exchange
+		ok bool
+	}
+	run1 := func(i int) outcome {
+		tst := &runState{vars: cloneVars(st.vars), jars: st.jars, resp: map[string]*captured{}}
+		tst.vars["trial"] = strconv.Itoa(i)
+		ex, c, err := do(ctx, b, step, "trials", tst, opt, tr)
+		if err != nil || c == nil {
+			return outcome{ex, false}
+		}
+		ok, _ := evalOne(b.Trials.Success, c, tst)
+		return outcome{ex, ok}
+	}
+	wins := 0
+	var exs []Exchange
+	if conc {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		outs := make([]outcome, n)
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				o := run1(i)
+				mu.Lock()
+				outs[i] = o
+				mu.Unlock()
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for _, o := range outs {
+			exs = append(exs, o.ex)
+			if o.ok {
+				wins++
+			}
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			select {
+			case <-ctx.Done():
+				return wins, exs
+			default:
+			}
+			o := run1(i)
+			exs = append(exs, o.ex)
+			if o.ok {
+				wins++
+			}
+		}
+	}
+	return wins, exs
+}
+
+func ensureJar(st *runState, name string) {
+	if name == "" {
+		name = "default"
+	}
+	if st.jars[name] == nil {
+		j, _ := cookiejar.New(nil)
+		st.jars[name] = j
+	}
+}
+
+func cloneVars(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in)+1)
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// sampleTrialExchanges keeps at most the first 3 and last exchange of an arm so
+// the evidence shows the shape without exploding the trace at N=200.
+func sampleTrialExchanges(arm string, exs []Exchange) []Exchange {
+	for i := range exs {
+		exs[i].Phase = "trials:" + arm
+	}
+	if len(exs) <= 4 {
+		return exs
+	}
+	out := append([]Exchange{}, exs[:3]...)
+	return append(out, exs[len(exs)-1])
+}
+
 // doPolled sends a step once, or -- with Poll -- until its Expect holds.
 func doPolled(ctx context.Context, b *Bundle, s Step, phase string, st *runState, opt Options, tr *http.Transport) ([]Exchange, *captured, error) {
 	if s.Poll == nil || s.Expect == nil {
@@ -433,7 +653,7 @@ func do(ctx context.Context, b *Bundle, s Step, phase string, st *runState, opt 
 			ex.RespHeader[h] = clip(v, 512)
 		}
 	}
-	if phase != "race" {
+	if phase != "race" && phase != "trials" {
 		st.resp[s.Name] = c
 		st.order = append(st.order, s.Name)
 		for _, e := range s.Extract {

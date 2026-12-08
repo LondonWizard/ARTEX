@@ -32,6 +32,9 @@ func (b *Bundle) Lint() []string {
 	if b.Race != nil {
 		all = append(all, b.Race.Assertion)
 	}
+	if b.Trials != nil {
+		all = append(all, b.Trials.Success)
+	}
 	for i, a := range all {
 		w := fmt.Sprintf("assert[%d]", i)
 		check(w, a.BodyContains)
@@ -42,14 +45,14 @@ func (b *Bundle) Lint() []string {
 			check(w, v)
 		}
 	}
-	for _, st := range append(append([]Step{}, b.Setup...), b.Steps...) {
+	for _, st := range b.lintSteps() {
 		for _, e := range st.Extract {
 			check("step "+st.Name+" extract", e.Regex)
 		}
 	}
 	// U5: a credential pasted from the hunter's own session defeats fresh-identity
 	// replay -- the triager does not have that session.
-	for _, st := range append(append([]Step{}, b.Setup...), b.Steps...) {
+	for _, st := range b.lintSteps() {
 		for k, v := range st.Headers {
 			if strings.Contains(v, "{{") {
 				continue
@@ -65,7 +68,7 @@ func (b *Bundle) Lint() []string {
 	// U5: logging into an account this bundle never created (run 1, F4: a "victim" the hunter had
 	// registered earlier in the run -> 401 for everyone else after a reset).
 	created := ""
-	for _, st := range append(append([]Step{}, b.Setup...), b.Steps...) {
+	for _, st := range b.lintSteps() {
 		body := strings.ToLower(st.Body)
 		if strings.Contains(body, "password") && !strings.Contains(st.Body, "{{") {
 			if m := emailLiteral.FindString(st.Body); m != "" && !strings.Contains(created, m) && loginish.MatchString(strings.ToLower(st.URL+" "+st.Name)) {
@@ -74,7 +77,7 @@ func (b *Bundle) Lint() []string {
 		}
 		created += st.Body + "\n"
 	}
-	if b.Control == nil {
+	if b.Control == nil && b.Trials == nil {
 		warns = append(warns, "no negative control: the replay can never return REPRODUCED")
 	}
 	if len(b.Setup) == 0 {
@@ -92,12 +95,21 @@ var (
 
 var credLiteral = regexp.MustCompile(`[A-Za-z0-9_\-\.=%+/]{16,}`)
 
+// lintSteps is every request the bundle issues, including the trials arms.
+func (b *Bundle) lintSteps() []Step {
+	out := append(append([]Step{}, b.Setup...), b.Steps...)
+	if b.Trials != nil {
+		out = append(out, b.Trials.Marker, b.Trials.Control)
+	}
+	return out
+}
+
 func (b *Bundle) producedText() string {
 	var sb strings.Builder
 	for _, v := range b.Vars {
 		sb.WriteString(v + "\n")
 	}
-	for _, s := range append(append([]Step{}, b.Setup...), b.Steps...) {
+	for _, s := range b.lintSteps() {
 		sb.WriteString(s.URL + "\n" + s.Body + "\n")
 		for _, h := range s.Headers {
 			sb.WriteString(h + "\n")

@@ -44,6 +44,10 @@ type Bundle struct {
 	Runs int `json:"runs,omitempty"`
 	// Race, when set, fires one step concurrently (race-condition classes).
 	Race *Race `json:"race,omitempty"`
+	// Trials, when set, is a STATISTICAL/DIFFERENTIAL predicate for inherently
+	// probabilistic classes (see Trials). It replaces Assert/Control/Race as the
+	// success test. Setup and Steps still run first to establish state/vars.
+	Trials *Trials `json:"trials,omitempty"`
 	// Class is the vulnerability class slug (idor, ssrf, xss, race-condition ...).
 	Class string `json:"class,omitempty"`
 }
@@ -122,6 +126,40 @@ type Race struct {
 	Attempts   int       `json:"attempts,omitempty"`
 }
 
+// Trials is a statistical/differential predicate for inherently probabilistic
+// classes -- race conditions, predictable/time-based secrets, bot-triggered or
+// async out-of-band effects -- where a single assertion is brittle and
+// "reproduced once" is not reproducible (leg 1 withheld three such findings as
+// STALE because a single recheck shot flaked). It fires a MARKER request and a
+// benign CONTROL request N times each and is satisfied only when the marker
+// succeeds materially more often than the control, a difference beyond chance
+// (oracle.TrialSeparation, a trusted versioned predicate). When Trials is set it
+// REPLACES Assert/Control/Race; Setup and Steps still run first to establish
+// state and extract variables the Marker/Control steps reference.
+type Trials struct {
+	// N trials per arm (2..200). More trials = more statistical power.
+	N int `json:"n"`
+	// Concurrent fires the N marker trials at once (race-condition classes); the
+	// control arm is always sequential. Sequential marker trials (default) suit
+	// predictable-secret / timing classes where {{trial}} indexes a candidate.
+	Concurrent bool `json:"concurrent,omitempty"`
+	// Marker is the exploit request for ONE trial. It may use {{trial}} (the
+	// 0-based trial index) and any var extracted in Setup/Steps.
+	Marker Step `json:"marker"`
+	// Control is the benign counterpart: the SAME operation without the exploit
+	// ingredient (own id, unforged token, a random guess of the same shape). It is
+	// what makes the separation meaningful and is REQUIRED.
+	Control Step `json:"control"`
+	// Success defines what counts as ONE successful trial, applied to each trial's
+	// response (and compared the same way for both arms).
+	Success Assertion `json:"success"`
+	// MinSuccess is the floor on marker successes before the statistical test runs
+	// (default 1); a single flaky shot is never confirmed regardless.
+	MinSuccess int `json:"min_success,omitempty"`
+	// PValueMax is the strongest p-value tolerated for CONFIRMED (default 0.01).
+	PValueMax float64 `json:"p_value_max,omitempty"`
+}
+
 var validMethod = regexp.MustCompile(`^[A-Z]{3,10}$`)
 
 // Parse decodes and validates a bundle.
@@ -150,11 +188,11 @@ func (b *Bundle) Validate() error {
 	if strings.TrimSpace(b.Target) == "" || !(strings.HasPrefix(b.Target, "http://") || strings.HasPrefix(b.Target, "https://")) {
 		errs = append(errs, "target must be an absolute http(s) origin")
 	}
-	if len(b.Steps) == 0 {
+	if len(b.Steps) == 0 && b.Trials == nil {
 		errs = append(errs, "steps: at least one step is required")
 	}
-	if len(b.Assert) == 0 && b.Race == nil {
-		errs = append(errs, "assert: at least one assertion (or a race block) is required")
+	if len(b.Assert) == 0 && b.Race == nil && b.Trials == nil {
+		errs = append(errs, "assert: at least one assertion (or a race/trials block) is required")
 	}
 	names := map[string]bool{}
 	check := func(where string, s Step) {
@@ -227,6 +265,36 @@ func (b *Bundle) Validate() error {
 		}
 		if b.Race.MinSuccess < 1 {
 			errs = append(errs, "race.min_success must be >= 1")
+		}
+	}
+	if b.Trials != nil {
+		if b.Race != nil || b.Control != nil {
+			errs = append(errs, "trials is mutually exclusive with race and a top-level control (the control arm IS the negative control)")
+		}
+		if b.Trials.N < 2 || b.Trials.N > 200 {
+			errs = append(errs, "trials.n must be 2..200")
+		}
+		check("trials.marker", b.Trials.Marker)
+		check("trials.control", b.Trials.Control)
+		if b.Trials.Marker.Name == "" || b.Trials.Control.Name == "" {
+			errs = append(errs, "trials: marker and control each need a name")
+		}
+		if b.Trials.Marker.Name == b.Trials.Control.Name {
+			errs = append(errs, "trials: marker and control must have distinct names")
+		}
+		if b.Trials.Success.empty() {
+			errs = append(errs, "trials.success: a non-empty success assertion is required")
+		}
+		if b.Trials.Success.BodyRegex != "" {
+			if _, err := regexp.Compile(b.Trials.Success.BodyRegex); err != nil {
+				errs = append(errs, fmt.Sprintf("trials.success: bad regex: %v", err))
+			}
+		}
+		if b.Trials.MinSuccess < 0 {
+			errs = append(errs, "trials.min_success must be >= 0")
+		}
+		if b.Trials.PValueMax < 0 || b.Trials.PValueMax > 0.5 {
+			errs = append(errs, "trials.p_value_max must be in [0,0.5] (0 = default 0.01)")
 		}
 	}
 	if b.Runs == 0 {

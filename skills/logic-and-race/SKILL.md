@@ -25,14 +25,22 @@ Then try to break each one. A broken invariant with a replayable proof is the fi
 - **Idempotency**: same key + different body; same key from a DIFFERENT user (does it return their cached response?);
   could another user's key ever be visible to you anywhere in the product?
 - **Races (TOCTOU)**: check-then-act on balances, single-use tokens, invites, votes, coupon redemption. Fire 20 identical
-  requests at once (`race` in the PoC bundle, or a Python thread pool through the proxy) and inspect the END state.
+  requests at once and inspect the END state. In the PoC bundle prove it with a `trials` block (concurrent): the marker
+  arm fires the operation n times at once, the control arm fires the SAME operation sequentially; it confirms only when
+  the concurrent arm succeeds beyond-chance more often than the sequential one. This is robust where a single assertion
+  on a seeded balance is not.
 - **Rate limits per request, not per attempt**: GraphQL aliases or batched arrays put 100 OTP/password attempts in one
   HTTP request.
 - **Predictable tokens**: collect 5-10 tokens you can mint yourself (reset links, share links, invite codes) with their
   issue times and user ids; look for time, sequence, id or a hash of guessable inputs (md5/sha1 of id + timestamp).
-  If you can derive your own, try deriving a victim's from whatever the app reveals about them.
+  If you can derive your own, try deriving a victim's from whatever the app reveals about them. Prove it with a `trials`
+  block (sequential): the marker arm tries n candidate tokens you derived (index them with `{{trial}}`), the control arm
+  tries n random tokens of the same shape; it confirms only when the derived candidates hit and the random ones do not.
 
 ## 3. Prove it so anyone can re-find it
 Create the state yourself in setup (top up, create the invoice, mint your own token), drive the invariant violation in
 steps, assert the impossible END state (negative balance, two redemptions, total <= 0, plan active while unpaid, another
 user's cached response), and make the control the same flow without the trick. Never assert a pre-existing balance or id.
+For anything timing- or probability-dependent (races, bot-visit XSS, predictable tokens, async effects) use a `trials`
+block instead of a single assertion: it repeats both arms and confirms only on a beyond-chance difference, so the proof
+survives an independent replay instead of flaking.
