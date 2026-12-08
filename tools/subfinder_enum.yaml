@@ -1,0 +1,14 @@
+version: 1
+name: subfinder_enum
+enabled: true
+command: subfinder
+args: ["-silent", "-no-color", "-all", "-timeout", "20"]
+short_description: "Enumerate subdomains of a root domain (passive sources only, no brute force)."
+description: "Passive subdomain enumeration; feeds the asset graph. For example.com this returns the host set including admin/sandbox surfaces. Nothing is touched on the target: all sources are third-party."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: domain
+    type: string
+    flag: -d
+    required: true
+    description: "Root domain, e.g. example.com"

@@ -1,0 +1,14 @@
+version: 1
+name: msf_console
+enabled: true
+command: msfconsole
+args: ["-q", "-x"]
+short_description: "Run a one-shot Metasploit command string (search/use/info/run) and exit."
+description: "Runs \"msfconsole -q -x <cmd>\". Use it to search modules (\"search type:auxiliary http\"), read a module (\"info auxiliary/scanner/http/http_version\"), or run a scanner with RHOSTS set. Keep commands read-only unless you have a control: a module that fires an exploit against production must be justified."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: cmd
+    type: string
+    position: 0
+    required: true
+    description: "Metasploit command string, e.g. \"search cve:2025-55182; exit\""

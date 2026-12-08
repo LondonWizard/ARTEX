@@ -1,0 +1,14 @@
+version: 1
+name: arjun_params
+enabled: true
+command: arjun
+args: ["-q", "-m", "GET", "--stable", "-t", "10"]
+short_description: "Discover hidden query parameters on one endpoint."
+description: "Parameter mining. Hidden parameters on this stack are how undocumented filters, sort, expand and include fields get found \u2014 and those are exactly where cross-tenant data leaks from. Returns a list of parameters that change the response."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: url
+    type: string
+    flag: -u
+    required: true
+    description: "Endpoint URL to test"

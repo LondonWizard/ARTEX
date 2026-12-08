@@ -1,0 +1,19 @@
+version: 1
+name: nmap_service
+enabled: true
+command: nmap
+args: ["-sV", "-Pn", "-T4", "--top-ports", "200", "--version-light"]
+short_description: "Service/version scan of one host (nmap -sV, light)."
+description: "Banner and version detection for the services on a host. Version strings are the input to the framework/CVE map: exact library versions are worth more than any amount of endpoint guessing."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: host
+    type: string
+    position: 0
+    required: true
+    description: "Host or IP"
+  - name: ports
+    type: string
+    flag: -p
+    required: false
+    description: "Explicit port list, e.g. 80,443,8080"

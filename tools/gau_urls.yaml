@@ -1,0 +1,14 @@
+version: 1
+name: gau_urls
+enabled: true
+command: gau
+args: ["--threads", "5", "--subs", "--blacklist", "png,jpg,jpeg,gif,svg,woff,woff2,ttf,ico"]
+short_description: "Fetch known URLs for a domain from the Common Crawl / wayback indexes."
+description: "Historical URL discovery: endpoints that existed in old builds and may still answer. Great for finding deprecated API versions (/api/v1 next to /api/v2) that kept their old auth model."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: domain
+    type: string
+    position: 0
+    required: true
+    description: "Domain, e.g. example.com"

@@ -1,0 +1,25 @@
+version: 1
+name: ffuf_dir
+enabled: true
+command: ffuf
+args: ["-s", "-mc", "200,201,204,301,302,307,401,403,405,500", "-t", "40", "-timeout", "10"]
+short_description: "Directory/route fuzz one base URL with a wordlist; prints status, size and URL."
+description: "Content discovery under a base URL: /opt/wordlists/api-common.txt covers API-shaped paths, common.txt the generic web paths. FUZZ is the placeholder, e.g. https://api.example.com/FUZZ. Always compare the 404 baseline: on this stack a wildcard 200 is common and reads as hundreds of hits \u2014 check the size column before believing a hit."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: url
+    type: string
+    flag: -u
+    required: true
+    description: "URL containing FUZZ"
+  - name: wordlist
+    type: string
+    flag: -w
+    required: false
+    description: "Path to a wordlist (default /opt/wordlists/api-common.txt)"
+  - name: method
+    type: string
+    flag: -X
+    required: false
+    enum: ["GET", "POST", "PUT", "DELETE", "PATCH"]
+    description: "HTTP method (default GET)"
