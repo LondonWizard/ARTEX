@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -60,16 +61,18 @@ func (t *ToolSet) replayOptions() replay.Options {
 
 // pocOutcome is what the hunter sees: enough to fix a failing bundle, not a dump.
 type pocOutcome struct {
-	FindingID  int64    `json:"finding_id"`
-	Verdict    string   `json:"verdict"`
-	Reason     string   `json:"reason"`
-	Promoted   bool     `json:"promoted_to_confirmed"`
-	ReceiptID  int64    `json:"receipt_id"`
-	Attempts   int      `json:"attempts_used"`
-	AttemptMax int      `json:"attempts_max"`
-	Failures   []string `json:"failures,omitempty"`
-	Trace      []string `json:"trace,omitempty"`
-	Next       string   `json:"next"`
+	FindingID int64  `json:"finding_id"`
+	Verdict   string `json:"verdict"`
+	Reason    string `json:"reason"`
+	Promoted  bool   `json:"promoted_to_confirmed"`
+	ReceiptID int64  `json:"receipt_id"`
+	// OracleReceipt is the signed, chained oracle_receipts row (U4).
+	OracleReceipt int64    `json:"oracle_receipt_id,omitempty"`
+	Attempts      int      `json:"attempts_used"`
+	AttemptMax    int      `json:"attempts_max"`
+	Failures      []string `json:"failures,omitempty"`
+	Trace         []string `json:"trace,omitempty"`
+	Next          string   `json:"next"`
 }
 
 func (t *ToolSet) runPoC(ctx context.Context, findingID int64, bundleRaw json.RawMessage) (*pocOutcome, error) {
@@ -117,6 +120,20 @@ func (t *ToolSet) runPoC(ctx context.Context, findingID int64, bundleRaw json.Ra
 	}
 	out := &pocOutcome{FindingID: findingID, Verdict: string(res.Verdict), Reason: res.Reason, Promoted: promoted,
 		ReceiptID: id, Attempts: n + 1, AttemptMax: maxPoCAttempts}
+	if res.Verdict == replay.Reproduced {
+		marker, control := "", ""
+		if len(res.Runs) > 0 && len(res.Runs[0].Exchanges) > 0 {
+			marker = res.Runs[0].Exchanges[len(res.Runs[0].Exchanges)-1].BodyHead
+		}
+		if res.Control != nil && len(res.Control.Exchanges) > 0 {
+			control = res.Control.Exchanges[len(res.Control.Exchanges)-1].BodyHead
+		}
+		if oid, oerr := d.RecordReplayOracle(findingID, id, b.Class, b.Target, marker, control); oerr != nil {
+			log.Printf("[poc] oracle receipt for finding %d: %v", findingID, oerr)
+		} else {
+			out.OracleReceipt = oid
+		}
+	}
 	for _, r := range res.Runs {
 		for _, a := range r.Asserts {
 			if !a.Pass {

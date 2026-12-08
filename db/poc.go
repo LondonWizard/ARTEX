@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/bcyw/artex/oracle"
 )
 
 // pocSchema stores the machine-replayable proof of each finding (U1), every
@@ -192,4 +194,34 @@ func b2i(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// RecordReplayOracle commits a passing replay into the (previously caller-less)
+// oracle spine (U4): a signed, hash-chained receipt in oracle_receipts, and the
+// finding's bug-memory primitive elevated to 'confirmed' with that receipt id.
+// The verdict comes from the deterministic replay (fresh identities + failing
+// negative control), never from a model. Best-effort; returns the receipt id.
+func (d *DB) RecordReplayOracle(findingID, replayReceiptID int64, class, target, markerBody, controlBody string) (int64, error) {
+	var vulnclass, name, summary string
+	if err := d.QueryRow(`SELECT vulnclass, name, summary FROM findings WHERE id=$1`, findingID).Scan(&vulnclass, &name, &summary); err != nil {
+		return 0, err
+	}
+	kind, tech := ClassifyPrimitive(vulnclass, name, summary)
+	fp := primitiveFingerprint(kind, tech, vulnclass)
+	if class == "" {
+		class = vulnclass
+	}
+	return d.RecordOracleVerdict(OracleVerdictInput{
+		Attempt:               oracle.NewAttempt(oracle.Class(class), target, target),
+		FindingID:             findingID,
+		PrimitiveFingerprint:  fp,
+		Verdict:               oracle.Confirmed,
+		NegativeControlPassed: true,
+		Reasons:               []string{fmt.Sprintf("deterministic replay receipt #%d: REPRODUCED from fresh identities, negative control failed", replayReceiptID)},
+		PlannedMethod:         "REPLAY",
+		PlannedURL:            target,
+		MarkerBody:            markerBody,
+		ControlBody:           controlBody,
+		ExpectedVsObserved:    "bundle assertions held on every run and failed on the control",
+	})
 }

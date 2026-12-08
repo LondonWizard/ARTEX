@@ -109,3 +109,22 @@ func TestReproGateOffSetting(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRecordReplayOracleSignsAndConfirmsPrimitive(t *testing.T) {
+	d, fid := newPoCFinding(t)
+	var task int64
+	_ = d.QueryRow(`SELECT task_id FROM findings WHERE id=$1`, fid).Scan(&task)
+	d.AfterFindingRecorded(RecordFindingInput{TaskID: task, VulnClass: "IDOR", Name: "idor", Summary: "s"}, nil, fid)
+	oid, err := d.RecordReplayOracle(fid, 1, "idor", "https://x.test", "marker", "control")
+	if err != nil || oid == 0 {
+		t.Fatalf("oid=%d err=%v", oid, err)
+	}
+	var n int
+	_ = d.QueryRow(`SELECT COUNT(*) FROM oracle_receipts`).Scan(&n)
+	if n != 1 {
+		t.Fatalf("receipts %d", n)
+	}
+	if _, err := d.VerifyReceiptChain(); err != nil {
+		t.Fatalf("chain: %v", err)
+	}
+}
