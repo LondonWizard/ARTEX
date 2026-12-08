@@ -109,6 +109,9 @@ func (p *Planner) wantConstraints() bool { return p.injectConstraints == nil || 
 func (p *Planner) todoFor(expID int64) *actool.TodoStore {
 	p.todoMu.Lock()
 	defer p.todoMu.Unlock()
+	if p.todos == nil { // zero-value Planner (tests, partial construction): init lazily
+		p.todos = map[int64]*actool.TodoStore{}
+	}
 	s := p.todos[expID]
 	if s == nil {
 		s = actool.NewTodoStore()

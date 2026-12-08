@@ -1061,9 +1061,23 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)
 	var wd *stallWatch // armed below once the work context exists (U12)
+	lg := newLoopGuard() // R8: per-run repeat detector
+	var loopAbort func(error)
 	emit := func(r db.Activity) {
 		if wd != nil {
 			wd.beat()
+		}
+		if r.Kind == "tool_use" {
+			switch n := lg.observe(r.Tool, r.Summary); n {
+			case loopSteerAt:
+				_ = e.SteerWork(intent.ID, loopSteerMessage(r.Tool, n))
+				log.Printf("[warden] task %s intent #%d: %s repeated %d times -- steered", t.ID, intent.ID, r.Tool, n)
+			case loopAbortAt:
+				log.Printf("[warden] task %s intent #%d: %s repeated %d times -- aborting the run", t.ID, intent.ID, r.Tool, n)
+				if loopAbort != nil {
+					loopAbort(errWorkStalled)
+				}
+			}
 		}
 		e.emitActivity(t, r)
 	}
@@ -1077,6 +1091,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// per-work child context so the planner's kill_work can stop just this work.
 	workCtx, workCancel := context.WithCancelCause(ectx)
 	e.registerWork(intent.ID, workCancel)
+	loopAbort = workCancel
 	wdIntent := intent.ID
 	wd = e.startStallWatch(fmt.Sprintf("task %s intent #%d (%s)", t.ID, intent.ID, name), e.stallAfter(), workCancel, func() {
 		if err := t.Store.TouchIntent(wdIntent); err != nil {
