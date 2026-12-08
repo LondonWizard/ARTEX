@@ -238,6 +238,8 @@ var builtinSkillVisibility = map[string][]string{
 	"pentest-method": {"pentest", "worker", "planner"},
 	"toolbelt":       {"pentest", "worker"},
 	"logic-and-race": {"pentest", "worker", "planner"},
+	// leg 3: unlinked-route discovery (the tier-3 gap was discovery, not exploitation).
+	"route-inference": {"pentest", "worker", "planner"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
