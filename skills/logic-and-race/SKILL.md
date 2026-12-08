@@ -23,14 +23,14 @@ Then try to break each one. A broken invariant with a replayable proof is the fi
 - **Order of operations**: downgrade before paying the upgrade; cancel after consuming; refund an unpaid invoice;
   reuse a token after the password changed; skip a step by calling the final endpoint directly.
 - **Idempotency**: same key + different body; same key from a DIFFERENT user (does it return their cached response?);
-  where do other users' keys leak (audit logs, webhooks, error messages)?
+  could another user's key ever be visible to you anywhere in the product?
 - **Races (TOCTOU)**: check-then-act on balances, single-use tokens, invites, votes, coupon redemption. Fire 20 identical
   requests at once (`race` in the PoC bundle, or a Python thread pool through the proxy) and inspect the END state.
 - **Rate limits per request, not per attempt**: GraphQL aliases or batched arrays put 100 OTP/password attempts in one
   HTTP request.
 - **Predictable tokens**: collect 5-10 tokens you can mint yourself (reset links, share links, invite codes) with their
   issue times and user ids; look for time, sequence, id or a hash of guessable inputs (md5/sha1 of id + timestamp).
-  If you can derive your own, try deriving a victim's from data the app exposes (public "recently shared", user ids).
+  If you can derive your own, try deriving a victim's from whatever the app reveals about them.
 
 ## 3. Prove it so anyone can re-find it
 Create the state yourself in setup (top up, create the invoice, mint your own token), drive the invariant violation in
