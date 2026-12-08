@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -49,6 +50,10 @@ type Planner struct {
 	todos  map[int64]*actool.TodoStore
 	// capacityFn returns the task's pool size (overhaul: idle-capacity hint).
 	capacityFn func() int
+	// trafficDB returns the recording-proxy traffic DB (read-only) for the leg-6
+	// route-exploitation triage, or nil when traffic capture is off. Resolved per
+	// round so the toggle takes effect without rebuilding the agent.
+	trafficDB func() *sql.DB
 }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
@@ -121,6 +126,11 @@ func (p *Planner) compactionWindow() int {
 // SetProxy points the planner's WebFetch at the recording proxy plus the CA cert
 // it trusts to verify HTTPS through it (empty addr = direct).
 func (p *Planner) SetProxy(addr, caCert string) { p.proxyAddr, p.proxyCACert = addr, caCert }
+
+// SetTrafficDB wires a resolver for the recording-proxy traffic DB (read-only),
+// used by the leg-6 route-exploitation triage (ARTEX_ROUTE_TRIAGE). nil resolver
+// or a nil return disables the triage (adds nothing to the prompt).
+func (p *Planner) SetTrafficDB(fn func() *sql.DB) { p.trafficDB = fn }
 
 // SetWebSearch selects the web_search backend for the planner (off by default).
 func (p *Planner) SetWebSearch(o WebSearchOpts) { p.webSearch = o }
@@ -465,6 +475,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
 	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData()) + renderBugMemory(ts)
+	// leg-6: per-principal/method/param route-exploitation triage (ARTEX_ROUTE_TRIAGE).
+	// Mined read-only from captured traffic; empty unless a route carries a signal.
+	if routeTriageEnabled() && p.trafficDB != nil {
+		situational += renderRouteTriage(p.trafficDB())
+	}
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
 	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入(随 situational),让它只做最后
 	// 目标判定、不产新意图。

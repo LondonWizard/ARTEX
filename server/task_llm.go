@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -587,6 +588,14 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetSteerWork(s.engine.SteerWork)
 	pl.SetContinueWork(s.engine.ContinueWork)
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	// leg-6 route-exploitation triage: read-only traffic DB resolver (nil when
+	// capture is off -> triage adds nothing). Resolved per round.
+	pl.SetTrafficDB(func() *sql.DB {
+		if tr := s.m.Traffic(); tr != nil && s.m.TrafficEnabled() {
+			return tr.DB()
+		}
+		return nil
+	})
 	pl.SetWorkerCapacity(s.m.Workers)
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner) // 操作约束注入 planner(可配置,默认开)
