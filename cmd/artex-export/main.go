@@ -136,7 +136,11 @@ WHERE f.status=? AND (?=0 OR f.task_id=?) ORDER BY f.id`
 		if err := writePack(dir, f, b, *header); err != nil {
 			fail(err)
 		}
-		index = append(index, fmt.Sprintf("| [F%d](%s/REPORT.md) | %s | %s | %s | receipt #%d %s |", f.ID, filepath.Base(dir), f.Severity, f.Class, mdEsc(f.Name), f.ReceiptID.Int64, f.ReceiptAt.String))
+		cls := f.Class
+		if b.Class != "" {
+			cls = b.Class
+		}
+		index = append(index, fmt.Sprintf("| [F%d](%s/REPORT.md) | %s | %s | %s | receipt #%d %s |", f.ID, filepath.Base(dir), f.Severity, cls, mdEsc(f.Name), f.ReceiptID.Int64, f.ReceiptAt.String))
 	}
 	idx := "# Findings -- triage pack\n\nEvery finding below was replayed by machine from fresh identities (2+ runs) with a failing negative control.\n" +
 		"Each directory reproduces standalone: `./run.sh` (needs `artex-replay`), or the curl transcript in REPORT.md.\n\n" +
@@ -198,8 +202,12 @@ func runScript(header string) string {
 func report(f finding, b *replay.Bundle, res *replay.Result) string {
 	var w strings.Builder
 	fmt.Fprintf(&w, "# %s\n\n", f.Name)
+	class := f.Class
+	if b.Class != "" {
+		class = b.Class // the bundle's slug is English and specific; the catalog label may not be
+	}
 	fmt.Fprintf(&w, "**Severity:** %s  \n**Class:** %s  \n**Target:** %s  \n**Verified:** replay receipt %d at %s -- %s\n\n",
-		f.Severity, f.Class, b.Target, f.ReceiptID.Int64, f.ReceiptAt.String, f.Reason.String)
+		f.Severity, class, b.Target, f.ReceiptID.Int64, f.ReceiptAt.String, f.Reason.String)
 	if f.Description != "" {
 		fmt.Fprintf(&w, "## Description\n\n%s\n\n", f.Description)
 	}
