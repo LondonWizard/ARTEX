@@ -144,6 +144,22 @@ func TestRenderRouteTriage_WrongMethodAndParams(t *testing.T) {
 	}
 }
 
+func TestRenderRouteTriage_FloodDoesNotStarve(t *testing.T) {
+	db := triageTestDB(t)
+	// A real cross-principal signal, inserted FIRST (oldest ts).
+	addExchange(t, db, "h", "GET", "/api/orders/{id}", "https://h/api/orders/7", 200, sessHead("session=AAA"))
+	addExchange(t, db, "h", "GET", "/api/orders/{id}", "https://h/api/orders/8", 403, sessHead("session=BBB"))
+	// Then a discovery flood of 404 probes (newest ts) that would fill a naive
+	// recent-N window and hide the signal above.
+	for i := 0; i < triageMaxRows+500; i++ {
+		addExchange(t, db, "h", "GET", fmt.Sprintf("/zz-probe-%d", i), fmt.Sprintf("https://h/zz-probe-%d", i), 404, "Host: h\n")
+	}
+	out := renderRouteTriage(db)
+	if !strings.Contains(out, "BROKEN ACCESS CONTROL") || !strings.Contains(out, "/api/orders/{id}") {
+		t.Errorf("signal starved by 404 flood -- fix regressed:\n%s", out)
+	}
+}
+
 func TestRouteTriageEnabled(t *testing.T) {
 	t.Setenv("ARTEX_ROUTE_TRIAGE", "1")
 	if !routeTriageEnabled() {

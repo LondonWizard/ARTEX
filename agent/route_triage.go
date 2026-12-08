@@ -193,10 +193,15 @@ func renderRouteTriage(tdb *sql.DB) string {
 	if tdb == nil {
 		return ""
 	}
+	// NB: exclude 404 BEFORE the LIMIT. Host-side route discovery writes tens of
+	// thousands of 404 probe rows; a plain recent-N window is dominated by that
+	// flood and starves the triage of real worker traffic (leg-6 bug). 404 is never
+	// a signal (classify -> scOther, dropped anyway), so filtering it keeps every
+	// signal-bearing row and the window cannot be starved.
 	rows, err := tdb.Query(`SELECT e.host, COALESCE(NULLIF(e.url_template,''), NULLIF(e.path,''), e.url) AS route,
 		e.method, e.status, e.url, b.req_head
 		FROM exchanges e JOIN exchange_bodies b ON e.id = b.id
-		WHERE e.host <> '' AND e.status > 0
+		WHERE e.host <> '' AND e.status > 0 AND e.status <> 404
 		ORDER BY e.ts DESC LIMIT ?`, triageMaxRows)
 	if err != nil {
 		return ""
