@@ -15,6 +15,7 @@ import (
 
 	"github.com/bcyw/artex/db"
 	"github.com/bcyw/artex/replay"
+	"github.com/bcyw/artex/skeptic"
 )
 
 // maxPoCAttempts bounds how many replays one finding may consume; a bundle that
@@ -67,12 +68,14 @@ type pocOutcome struct {
 	Promoted  bool   `json:"promoted_to_confirmed"`
 	ReceiptID int64  `json:"receipt_id"`
 	// OracleReceipt is the signed, chained oracle_receipts row (U4).
-	OracleReceipt int64    `json:"oracle_receipt_id,omitempty"`
-	Attempts      int      `json:"attempts_used"`
-	AttemptMax    int      `json:"attempts_max"`
-	Failures      []string `json:"failures,omitempty"`
-	Trace         []string `json:"trace,omitempty"`
-	Next          string   `json:"next"`
+	OracleReceipt int64 `json:"oracle_receipt_id,omitempty"`
+	// Skeptic is the second-model-family review (U26), when configured.
+	Skeptic    *skeptic.Verdict `json:"skeptic,omitempty"`
+	Attempts   int              `json:"attempts_used"`
+	AttemptMax int              `json:"attempts_max"`
+	Failures   []string         `json:"failures,omitempty"`
+	Trace      []string         `json:"trace,omitempty"`
+	Next       string           `json:"next"`
 }
 
 func (t *ToolSet) runPoC(ctx context.Context, findingID int64, bundleRaw json.RawMessage) (*pocOutcome, error) {
@@ -111,15 +114,43 @@ func (t *ToolSet) runPoC(ctx context.Context, findingID int64, bundleRaw json.Ra
 	res := replay.Run(rctx, b, opt)
 	full, _ := json.Marshal(res)
 	ctlFailed := res.Control != nil && !res.Control.Pass && res.Control.Error == ""
+	// U26: a reproduced claim is reviewed by a second model family before it may
+	// be promoted. Skeptic errors fail OPEN (logged): availability of a reviewer
+	// must not block a replay-proven finding.
+	var review *skeptic.Verdict
+	if res.Verdict == replay.Reproduced && skeptic.Enabled() {
+		var fname, fclass, fsev, fdesc, fimp string
+		_ = d.QueryRowContext(ctx, `SELECT f.name, f.vulnclass, f.severity, COALESCE(s.description,''), COALESCE(s.impact,'')
+FROM findings f LEFT JOIN finding_report_sections s ON s.finding_id=f.id WHERE f.id=$1`, findingID).Scan(&fname, &fclass, &fsev, &fdesc, &fimp)
+		var tr []string
+		for _, r := range res.Runs {
+			for _, ex := range r.Exchanges {
+				tr = append(tr, fmt.Sprintf("[%s run%d] %s %s -> %d %s", ex.Phase, r.Run, ex.Method, clipStr(ex.URL, 120), ex.Status, clipStr(strings.ReplaceAll(ex.BodyHead, "\n", " "), 300)))
+			}
+		}
+		sctx, scancel := context.WithTimeout(ctx, 2*time.Minute)
+		v, serr := skeptic.Review(sctx, skeptic.Input{Title: fname, Class: fclass, Severity: fsev, Description: fdesc, Impact: fimp, Bundle: canon, Trace: tr})
+		scancel()
+		if serr != nil {
+			log.Printf("[skeptic] finding %d: %v (failing open)", findingID, serr)
+		} else {
+			review = v
+		}
+	}
+	hold := review != nil && !review.Real
 	rc := db.ReplayReceipt{FindingID: findingID, BundleSHA: sha, Verdict: string(res.Verdict), Reason: res.Reason,
 		FreshIdentity: res.FreshJars, Runs: len(res.Runs), ControlFailed: ctlFailed, Egress: res.EgressProxy,
-		Replayer: "artex/" + t.worker, Result: string(full)}
+		Replayer: "artex/" + t.worker, Result: string(full), Hold: hold}
 	id, promoted, err := d.AddReplayReceipt(ctx, rc)
 	if err != nil {
 		return nil, err
 	}
 	out := &pocOutcome{FindingID: findingID, Verdict: string(res.Verdict), Reason: res.Reason, Promoted: promoted,
 		ReceiptID: id, Attempts: n + 1, AttemptMax: maxPoCAttempts}
+	if review != nil {
+		_ = d.SaveReview(ctx, findingID, id, "skeptic/"+review.Model, review.Real, review.Severity, review.Reason)
+		out.Skeptic = review
+	}
 	if res.Verdict == replay.Reproduced {
 		marker, control := "", ""
 		if len(res.Runs) > 0 && len(res.Runs[0].Exchanges) > 0 {
@@ -166,6 +197,12 @@ func (t *ToolSet) runPoC(ctx context.Context, findingID int64, bundleRaw json.Ra
 	switch res.Verdict {
 	case replay.Reproduced:
 		out.Next = "done: the finding is confirmed and reportable; do not resubmit"
+		if hold {
+			out.Next = "REPRODUCED but the independent Skeptic (" + review.Model + ") disputes that it is a vulnerability: " + review.Reason +
+				" -- the finding stays pending. Either prove real impact on another user/tenant/secret (stronger assertions) and resubmit, or record_fact and move on."
+		} else if review != nil && review.Severity != "" && review.Severity != "none" {
+			out.Next += "; Skeptic severity: " + review.Severity
+		}
 	case replay.NoControl:
 		out.Next = "add a negative control (control.steps) and resubmit"
 	case replay.ControlPassed:

@@ -44,6 +44,17 @@ CREATE TABLE IF NOT EXISTS finding_fingerprints (
   created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE INDEX IF NOT EXISTS idx_finding_fingerprints_fp ON finding_fingerprints(fingerprint);
+CREATE TABLE IF NOT EXISTS finding_reviews (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  finding_id  INTEGER NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+  reviewer    TEXT NOT NULL,
+  real        INTEGER NOT NULL,
+  severity    TEXT NOT NULL DEFAULT '',
+  reason      TEXT NOT NULL DEFAULT '',
+  receipt_id  INTEGER,
+  created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_finding_reviews_finding ON finding_reviews(finding_id, id DESC);
 `
 
 // VerdictReproduced is the only replay verdict that can confirm a finding.
@@ -67,6 +78,8 @@ type ReplayReceipt struct {
 	Replayer      string `json:"replayer"`
 	Result        string `json:"-"`
 	CreatedAt     string `json:"created_at"`
+	// Hold records the receipt but does not promote (U26: the Skeptic disputed it).
+	Hold bool `json:"-"`
 }
 
 // SavePoC upserts the finding's bundle.
@@ -96,7 +109,7 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`, r.FindingID, r.BundleSHA, 
 			b2i(r.ControlFailed), r.Egress, r.Replayer, r.Result).Scan(&id); e != nil {
 			return e
 		}
-		if !receiptPasses(r) {
+		if !receiptPasses(r) || r.Hold {
 			return nil
 		}
 		var status string
@@ -224,4 +237,11 @@ func (d *DB) RecordReplayOracle(findingID, replayReceiptID int64, class, target,
 		ControlBody:           controlBody,
 		ExpectedVsObserved:    "bundle assertions held on every run and failed on the control",
 	})
+}
+
+// SaveReview records an independent review (U26 Skeptic) of a finding.
+func (d *DB) SaveReview(ctx context.Context, findingID, receiptID int64, reviewer string, real bool, severity, reason string) error {
+	_, err := d.ExecContext(ctx, `INSERT INTO finding_reviews(finding_id,reviewer,real,severity,reason,receipt_id) VALUES($1,$2,$3,$4,$5,$6)`,
+		findingID, reviewer, b2i(real), severity, reason, receiptID)
+	return err
 }
