@@ -42,6 +42,7 @@ type finding struct {
 	Bundle, BundleSHA                          sql.NullString
 	ReceiptID                                  sql.NullInt64
 	Verdict, Reason, Egress, Result, ReceiptAt sql.NullString
+	Review                                     string // latest independent (Skeptic) review, rendered
 }
 
 var slugRe = regexp.MustCompile(`[^a-z0-9]+`)
@@ -107,6 +108,15 @@ WHERE f.status=? AND (?=0 OR f.task_id=?) ORDER BY f.id`
 		if !f.Bundle.Valid || !f.ReceiptID.Valid {
 			skipped = append(skipped, fmt.Sprintf("- F%d %s: no passing fresh-identity replay receipt for its current bundle", f.ID, f.Name))
 			continue
+		}
+		var rv, rsev, rreason string
+		var rreal int
+		if db.QueryRow(`SELECT reviewer, real, severity, reason FROM finding_reviews WHERE finding_id=? AND reviewer LIKE 'skeptic/%' ORDER BY id DESC LIMIT 1`, f.ID).Scan(&rv, &rreal, &rsev, &rreason) == nil {
+			verdict := "accepted"
+			if rreal == 0 {
+				verdict = "DISPUTED"
+			}
+			f.Review = fmt.Sprintf("%s by %s, severity %s -- %s", verdict, strings.TrimPrefix(rv, "skeptic/"), rsev, rreason)
 		}
 		b, err := replay.Parse([]byte(f.Bundle.String))
 		if err != nil {
@@ -208,6 +218,9 @@ func report(f finding, b *replay.Bundle, res *replay.Result) string {
 	}
 	fmt.Fprintf(&w, "**Severity:** %s  \n**Class:** %s  \n**Target:** %s  \n**Verified:** replay receipt %d at %s -- %s\n\n",
 		f.Severity, class, b.Target, f.ReceiptID.Int64, f.ReceiptAt.String, f.Reason.String)
+	if f.Review != "" {
+		fmt.Fprintf(&w, "**Independent review:** %s\n\n", f.Review)
+	}
 	if f.Description != "" {
 		fmt.Fprintf(&w, "## Description\n\n%s\n\n", f.Description)
 	}
