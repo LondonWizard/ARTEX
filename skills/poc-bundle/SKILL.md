@@ -23,7 +23,11 @@ fresh account, send your requests, and compare. `submit_poc` does exactly that, 
 4. **Always a control.** Same request without the exploit ingredient: your own object id, the
    unmodified parameter, no forged token, an allowed origin. The control must NOT satisfy the
    assertions. If submit_poc says CONTROL_PASSED, your assertion is not specific to the bug.
-5. **Race conditions use `race`.** `{"step":"withdraw","n":20,"min_success":2,"assertion":{"status":200}}`
+5. **Never assert state you did not create.** A balance, id or count that existed before your bundle ran
+   (a seeded org's balance, invoice #17) will differ for the next replayer and the proof dies. Top up / create
+   the object in setup, extract its id/value into a var, and assert relations: `var_equals`, `{{var}}` in
+   `body_contains`, or a shape such as `body_regex: "\"balance\":-\\d+"`. submit_poc returns `lint` warnings for this.
+6. **Race conditions use `race`.** `{"step":"withdraw","n":20,"min_success":2,"assertion":{"status":200}}`
    and assert the impossible end state in a later step (negative balance, two redemptions).
 
 ## Skeleton
