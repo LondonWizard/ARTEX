@@ -269,7 +269,9 @@ func runOnce(ctx context.Context, b *Bundle, steps []Step, phase string, opt Opt
 func race(ctx context.Context, b *Bundle, s Step, st *runState, opt Options, tr *http.Transport) (int, []Exchange) {
 	attempts := b.Race.Attempts
 	if attempts <= 0 {
-		attempts = 1
+		// A race that the hunter won on its own network can miss on a triager's:
+		// give an unspecified race up to 3 tries (still one verdict per run).
+		attempts = 3
 	}
 	var all []Exchange
 	best := 0
