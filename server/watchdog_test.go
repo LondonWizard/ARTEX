@@ -34,7 +34,7 @@ func TestStallWatchSparesActiveRun(t *testing.T) {
 	defer w.close()
 	for i := 0; i < 12; i++ {
 		time.Sleep(500 * time.Millisecond)
-		w.beat()
+		w.progressed() // an active run makes tool calls (R7)
 	}
 	if ctx.Err() != nil {
 		t.Fatal("active run was aborted")
