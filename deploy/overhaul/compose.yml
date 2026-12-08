@@ -22,18 +22,36 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     restart: unless-stopped
+  llmgw:
+    # U29b: the LLM key lives only in this container (llm.env); ARTEX gets a dummy key.
+    image: python:3.12-slim-bookworm
+    networks:
+      artex_int: {aliases: [llmgw]}
+    depends_on: [egress]
+    env_file: [./llm.env]
+    environment:
+      HTTPS_PROXY: egress:3128
+      LLMGW_UPSTREAM: https://openrouter.ai
+    command: ["python3", "-u", "/llmgw/llmgw.py"]
+    volumes: ["./llmgw:/llmgw:ro"]
+    read_only: true
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
   artex:
     image: ${ARTEX_IMAGE:-artex:overhaul}
     networks: [artex_int]
-    depends_on: [egress]
+    depends_on: [egress, llmgw]
     entrypoint: ["/bin/sh", "/preflight/preflight.sh"]
     env_file: [./artex.env]
     environment:
       ARTEX_DB_PATH: /app/data/artex.sqlite
       ARTEX_GLOBAL_PROXY: http://egress:3128
-      ARTEX_LLM_PROXY: http://egress:3128
+      ARTEX_LLM_PROXY: ""
       ARTEX_LLM_PROVIDER: openai
-      ARTEX_LLM_BASE_URL: https://openrouter.ai/api/v1
+      ARTEX_LLM_BASE_URL: http://llmgw:8080/api/v1
+      OPENAI_API_KEY: via-llmgw
       ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-deepseek/deepseek-v4.1-flash-1017}
       ARTEX_ATTACK_ENABLED: "1"
       ARTEX_SCOPE: ${ARTEX_SCOPE:?set the exact in-scope hosts}
