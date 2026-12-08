@@ -5,12 +5,17 @@
 //
 //	artex-export --db artex.sqlite --out DIR [--status confirmed] [--task N] [--header 'K: V']
 //
+// --recheck (U6) re-replays each bundle at export time; a finding that no longer
+// reproduces is withheld as STALE, because a target that patched within hours
+// (measured on whop: 34 flipped OPEN->PATCHED in 45 min) must not receive a dead report.
+//
 // It opens the database read-only. A finding is exported only if its current
 // bundle has a passing fresh-identity receipt (the U3 invariant); anything else
 // is listed in SKIPPED.md with the reason, so nothing disappears silently.
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -22,6 +27,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -57,6 +63,8 @@ func main() {
 	status := flag.String("status", "confirmed", "finding status to export")
 	task := flag.Int64("task", 0, "only this task id (0 = all)")
 	header := flag.String("header", "", "program header the triager must send, e.g. 'X-Program: value' (rendered into run.sh as a variable, never the value)")
+	recheck := flag.Bool("recheck", false, "U6: replay every bundle NOW (2 runs + control) and withhold any that no longer reproduce (likely patched)")
+	proxy := flag.String("proxy", os.Getenv("ARTEX_REPLAY_PROXY"), "proxy for --recheck replays")
 	flag.Parse()
 	if *dbPath == "" || *out == "" {
 		flag.Usage()
@@ -104,6 +112,25 @@ WHERE f.status=? AND (?=0 OR f.task_id=?) ORDER BY f.id`
 		if err != nil {
 			skipped = append(skipped, fmt.Sprintf("- F%d %s: stored bundle no longer parses: %v", f.ID, f.Name, err))
 			continue
+		}
+		if *recheck {
+			opt := replay.Options{Proxy: *proxy, ExtraHeaders: map[string]string{}}
+			if *header != "" {
+				if k, v, ok := strings.Cut(*header, ":"); ok {
+					opt.ExtraHeaders[strings.TrimSpace(k)] = strings.TrimSpace(v)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			fresh := replay.Run(ctx, b, opt)
+			cancel()
+			if fresh.Verdict != replay.Reproduced {
+				skipped = append(skipped, fmt.Sprintf("- F%d %s: STALE -- re-replayed %s: %s (%s); likely patched or environment changed", f.ID, f.Name, fresh.FinishedAt, fresh.Verdict, fresh.Reason))
+				continue
+			}
+			raw, _ := json.Marshal(fresh)
+			f.Result = sql.NullString{String: string(raw), Valid: true}
+			f.ReceiptAt = sql.NullString{String: fresh.FinishedAt + " (re-verified at export)", Valid: true}
+			f.Reason = sql.NullString{String: fresh.Reason, Valid: true}
 		}
 		dir := filepath.Join(*out, fmt.Sprintf("F%d-%s", f.ID, slug(f.Name)))
 		if err := writePack(dir, f, b, *header); err != nil {
