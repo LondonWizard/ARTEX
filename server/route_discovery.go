@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -190,14 +191,17 @@ func (e *Engine) runDiscoveryPass(ctx context.Context, t *Task, host string) int
 	base := scheme + "://" + host
 	// Wildcard baseline: if an unknown path returns 2xx/3xx the host is a
 	// catch-all and status alone cannot mean "exists"; fall back to size.
-	wStatus, wLen := discoveryProbe(ctx, client, base+"/zz-"+randToken()+"-"+randToken())
+	wStatus, wLen, wErr := discoveryProbe(ctx, client, base+"/zz-"+randToken()+"-"+randToken())
 	catchAll := wStatus >= 200 && wStatus < 400
+	log.Printf("[discovery] task %s host %s: proxy=%q ca=%v scheme=%s baseline status=%d err=%q", t.ID, host, e.m.ProxyAddr(), e.m.ProxyCACert() != "", scheme, wStatus, wErr)
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, conc)
 	hits, probed := 0, 0
+	var sampleErr string
+	var sample2xx string
 	for _, c := range cands {
 		if ctx.Err() != nil {
 			break
@@ -208,9 +212,15 @@ func (e *Engine) runDiscoveryPass(ctx context.Context, t *Task, host string) int
 			defer wg.Done()
 			defer func() { <-sem }()
 			u := base + "/" + c
-			st, ln := discoveryProbe(ctx, client, u)
+			st, ln, errs := discoveryProbe(ctx, client, u)
 			mu.Lock()
 			probed++
+			if errs != "" && sampleErr == "" {
+				sampleErr = errs
+			}
+			if st != 0 && st != 404 && sample2xx == "" {
+				sample2xx = fmt.Sprintf("%s->%d", c, st)
+			}
 			mu.Unlock()
 			if !discoveryHit(st, ln, catchAll, wLen) {
 				return
@@ -225,7 +235,7 @@ func (e *Engine) runDiscoveryPass(ctx context.Context, t *Task, host string) int
 		}(c)
 	}
 	wg.Wait()
-	log.Printf("[discovery] task %s host %s: %d candidates, %d probed, %d live routes (catch-all=%v)", t.ID, host, len(cands), probed, hits, catchAll)
+	log.Printf("[discovery] task %s host %s: %d candidates, %d probed, %d live routes (catch-all=%v) sampleErr=%q sample2xx=%q", t.ID, host, len(cands), probed, hits, catchAll, sampleErr, sample2xx)
 	return hits
 }
 
@@ -258,21 +268,21 @@ func (e *Engine) discoveryClient() *http.Client {
 	return &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-// discoveryProbe issues one GET and returns (status, bodyLen). status 0 = error.
-func discoveryProbe(ctx context.Context, client *http.Client, u string) (int, int) {
+// discoveryProbe issues one GET and returns (status, bodyLen, errString). status 0 = error.
+func discoveryProbe(ctx context.Context, client *http.Client, u string) (int, int, string) {
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(rctx, http.MethodGet, u, nil)
 	if err != nil {
-		return 0, 0
+		return 0, 0, err.Error()
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, 0
+		return 0, 0, err.Error()
 	}
 	defer resp.Body.Close()
 	n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-	return resp.StatusCode, int(n)
+	return resp.StatusCode, int(n), ""
 }
 
 var discoveryInteresting = map[int]bool{
