@@ -27,7 +27,10 @@ fresh account, send your requests, and compare. `submit_poc` does exactly that, 
    (a seeded org's balance, invoice #17) will differ for the next replayer and the proof dies. Top up / create
    the object in setup, extract its id/value into a var, and assert relations: `var_equals`, `{{var}}` in
    `body_contains`, or a shape such as `body_regex: "\"balance\":-\\d+"`. submit_poc returns `lint` warnings for this.
-6. **Race conditions use `race`.** `{"step":"withdraw","n":20,"min_success":2,"assertion":{"status":200}}`
+6. **Never depend on list position.** Lists grow while you test (other users, other workers, you). If the
+   proof reads an item from a list or search, filter it by something unique (`?q=<exact name>`, the object id)
+   instead of hoping it is on page 1.
+7. **Race conditions use `race`.** `{"step":"withdraw","n":20,"min_success":2,"assertion":{"status":200}}`
    and assert the impossible end state in a later step (negative balance, two redemptions).
 
 ## Out-of-band and delayed effects (XSS executed by staff, SSRF callbacks, bots, async jobs)

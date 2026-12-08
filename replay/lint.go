@@ -42,6 +42,11 @@ func (b *Bundle) Lint() []string {
 			check(w, v)
 		}
 	}
+	for _, st := range append(append([]Step{}, b.Setup...), b.Steps...) {
+		for _, e := range st.Extract {
+			check("step "+st.Name+" extract", e.Regex)
+		}
+	}
 	if b.Control == nil {
 		warns = append(warns, "no negative control: the replay can never return REPRODUCED")
 	}
@@ -51,7 +56,7 @@ func (b *Bundle) Lint() []string {
 	return warns
 }
 
-var stateLiteral = regexp.MustCompile(`-?\b\d{4,}\b|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
+var stateLiteral = regexp.MustCompile(`-?\b\d{4,}\b|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b|\b[0-9a-fA-F]{16,}\b`)
 
 func (b *Bundle) producedText() string {
 	var sb strings.Builder

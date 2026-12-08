@@ -21,3 +21,14 @@ func TestLintFlagsSharedStateLiterals(t *testing.T) {
 		t.Fatalf("missing setup/control warnings: %v", b.Lint())
 	}
 }
+
+func TestLintFlagsLongHexSecrets(t *testing.T) {
+	b := &Bundle{Target: "https://x.test",
+		Setup:   []Step{{Name: "s", Method: "POST", URL: "/signup"}},
+		Steps:   []Step{{Name: "l", Method: "GET", URL: "/api/apps/search?q=&fields=*", Extract: []Extract{{Var: "k", Regex: "(HCN\\{MKT-05-fc0b3b3c242e7c932db2\\})"}}}},
+		Assert:  []Assertion{{Step: "l", BodyContains: "fc0b3b3c242e7c932db2"}},
+		Control: &Control{Steps: []Step{{Name: "l", Method: "GET", URL: "/"}}}}
+	if w := b.Lint(); len(w) != 2 {
+		t.Fatalf("want assertion + extract flagged, got %v", w)
+	}
+}
