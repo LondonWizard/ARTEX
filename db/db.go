@@ -237,6 +237,7 @@ var builtinSkillVisibility = map[string][]string{
 	"poc-bundle":     {"pentest", "worker", "planner", "mainagent"},
 	"pentest-method": {"pentest", "worker", "planner"},
 	"toolbelt":       {"pentest", "worker"},
+	"logic-and-race": {"pentest", "worker", "planner"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
