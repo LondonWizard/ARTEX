@@ -601,8 +601,17 @@ func sanitizeContentParts(req *http.Request) {
 		if mm == nil {
 			continue
 		}
-		// An empty STRING content on a tool/user message (a silent command's output)
-		// is expanded by the router into a text part with no text -> 400 upstream.
+		// A tool/user message with NO content key, null content or an empty string
+		// (a silent command's output, serialised with omit-empty) is expanded by the
+		// router into a text part with no text -> 400 upstream. Confirmed from a
+		// captured failing request: 42 tool messages, 41 with content.
+		if role, _ := mm["role"].(string); role == "tool" || role == "user" {
+			if c, present := mm["content"]; !present || c == nil {
+				mm["content"] = "(empty output)"
+				fixed++
+				continue
+			}
+		}
 		if str, isStr := mm["content"].(string); isStr {
 			if role, _ := mm["role"].(string); (role == "tool" || role == "user") && strings.TrimSpace(str) == "" {
 				mm["content"] = "(empty output)"

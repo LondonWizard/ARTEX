@@ -78,7 +78,7 @@ func TestSanitizeEmptyStringToolContent(t *testing.T) {
 	}))
 	defer srv.Close()
 	c, _ := quotaAwareHTTPClient("", "")
-	body := `{"messages":[{"role":"assistant","content":"","tool_calls":[{"id":"1"}]},{"role":"tool","tool_call_id":"1","content":""},{"role":"user","content":"hi"}]}`
+	body := `{"messages":[{"role":"assistant","content":"","tool_calls":[{"id":"1"}]},{"role":"tool","tool_call_id":"1","content":""},{"role":"user","content":"hi"},{"role":"tool","tool_call_id":"2"},{"role":"assistant","tool_calls":[{"id":"3"}]}]}`
 	req, _ := http.NewRequest(http.MethodPost, srv.URL, bytes.NewReader([]byte(body)))
 	resp, err := c.Do(req)
 	if err != nil {
@@ -89,7 +89,10 @@ func TestSanitizeEmptyStringToolContent(t *testing.T) {
 	if msgs[0].(map[string]any)["content"] != "" {
 		t.Fatal("assistant content must be left alone")
 	}
-	if msgs[1].(map[string]any)["content"] != "(empty output)" || msgs[2].(map[string]any)["content"] != "hi" {
+	if _, has := msgs[4].(map[string]any)["content"]; has {
+		t.Fatal("assistant without content must stay without content")
+	}
+	if msgs[1].(map[string]any)["content"] != "(empty output)" || msgs[2].(map[string]any)["content"] != "hi" || msgs[3].(map[string]any)["content"] != "(empty output)" {
 		t.Fatalf("%v", msgs)
 	}
 }
