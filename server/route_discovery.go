@@ -40,6 +40,11 @@ const discoveryPollInterval = 20 * time.Second
 
 func discoveryEnabled() bool { return strings.TrimSpace(os.Getenv("ARTEX_ROUTE_DISCOVERY")) != "0" }
 
+// discoveryV2Enabled gates the leg-5 generator (template-normalized, round-robin
+// budgeted) + method/status triage + the second discovery pass. Default ON; the
+// A arm of the leg-5 A/B sets ARTEX_DISCOVERY_V2=0 to reproduce leg-4 behaviour.
+func discoveryV2Enabled() bool { return strings.TrimSpace(os.Getenv("ARTEX_DISCOVERY_V2")) != "0" }
+
 func envInt(name string, def int) int {
 	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name))); err == nil && v > 0 {
 		return v
@@ -172,16 +177,13 @@ func anyHasPrefix(ss []string, p string) bool {
 
 // runDiscoveryPass generates candidates for one host, probes them through the
 // recording proxy, and records every live route as an endpoint asset. Returns
-// the number of new routes recorded.
+// the number of new routes recorded. With v2 it runs up to ARTEX_DISCOVERY_PASSES
+// passes, each pass re-seeding routegen from the routes the previous pass found.
 func (e *Engine) runDiscoveryPass(ctx context.Context, t *Task, host string) int {
 	maxCands := envInt("ARTEX_DISCOVERY_MAX", 1500)
 	conc := envInt("ARTEX_DISCOVERY_CONCURRENCY", 6)
 	observed, scheme := e.observedForHost(host)
 	if len(observed) == 0 {
-		return 0
-	}
-	cands := routegenCandidates(observed, maxCands)
-	if len(cands) == 0 {
 		return 0
 	}
 	client := e.discoveryClient()
@@ -191,52 +193,144 @@ func (e *Engine) runDiscoveryPass(ctx context.Context, t *Task, host string) int
 	base := scheme + "://" + host
 	// Wildcard baseline: if an unknown path returns 2xx/3xx the host is a
 	// catch-all and status alone cannot mean "exists"; fall back to size.
-	wStatus, wLen, wErr := discoveryProbe(ctx, client, base+"/zz-"+randToken()+"-"+randToken())
+	wStatus, wLen, _, wErr := discoveryProbe(ctx, client, base+"/zz-"+randToken()+"-"+randToken())
 	catchAll := wStatus >= 200 && wStatus < 400
-	log.Printf("[discovery] task %s host %s: proxy=%q ca=%v scheme=%s baseline status=%d err=%q", t.ID, host, e.m.ProxyAddr(), e.m.ProxyCACert() != "", scheme, wStatus, wErr)
+	log.Printf("[discovery] task %s host %s: proxy=%q ca=%v scheme=%s baseline status=%d err=%q v2=%v", t.ID, host, e.m.ProxyAddr(), e.m.ProxyCACert() != "", scheme, wStatus, wErr, discoveryV2Enabled())
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, conc)
-	hits, probed := 0, 0
-	var sampleErr string
-	var sample2xx string
-	for _, c := range cands {
+	v2 := discoveryV2Enabled()
+	passes := 1
+	if v2 {
+		passes = envInt("ARTEX_DISCOVERY_PASSES", 2)
+	}
+	seedPaths := observed // routegen input, grows across passes with discovered hits
+	foundPaths := map[string]bool{}
+	totalHits := 0
+
+	for pass := 1; pass <= passes; pass++ {
 		if ctx.Err() != nil {
 			break
 		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(c string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			u := base + "/" + c
-			st, ln, errs := discoveryProbe(ctx, client, u)
-			mu.Lock()
-			probed++
-			if errs != "" && sampleErr == "" {
-				sampleErr = errs
+		var cands []string
+		if v2 {
+			cands = routegenCandidatesV2(seedPaths, maxCands)
+		} else {
+			cands = routegenCandidates(seedPaths, maxCands)
+		}
+		// Drop candidates already probed/found in an earlier pass.
+		if pass > 1 {
+			filtered := cands[:0]
+			for _, c := range cands {
+				if !foundPaths["/"+c] {
+					filtered = append(filtered, c)
+				}
 			}
-			if st != 0 && st != 404 && sample2xx == "" {
-				sample2xx = fmt.Sprintf("%s->%d", c, st)
+			cands = filtered
+		}
+		if len(cands) == 0 {
+			break
+		}
+
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, conc)
+		hits, probed := 0, 0
+		var newHitPaths []string
+		var sampleErr, sample2xx string
+		for _, c := range cands {
+			if ctx.Err() != nil {
+				break
 			}
-			mu.Unlock()
-			if !discoveryHit(st, ln, catchAll, wLen) {
-				return
-			}
-			if _, err := e.m.assets.UpsertEndpoint(pgdb.UpsertEndpointReq{URL: u, Method: "GET", TaskID: taskID}); err != nil {
-				return
-			}
-			_ = e.m.assets.AddAutoScope(taskID, "endpoint", "", u, "") // host already scoped; belt-and-suspenders
-			mu.Lock()
-			hits++
-			mu.Unlock()
-		}(c)
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(c string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				u := base + "/" + c
+				st, ln, allow, errs := discoveryProbe(ctx, client, u)
+				mu.Lock()
+				probed++
+				if errs != "" && sampleErr == "" {
+					sampleErr = errs
+				}
+				if st != 0 && st != 404 && sample2xx == "" {
+					sample2xx = fmt.Sprintf("%s->%d", c, st)
+				}
+				mu.Unlock()
+				if !discoveryHit(st, ln, catchAll, wLen) {
+					return
+				}
+				// Method/status triage (v2): record the endpoint with the REAL
+				// method(s). A 405 with an Allow header names the methods the route
+				// actually serves; probing GET and recording GET mislabels a
+				// POST-only route. Fall back to GET. The observed status is stashed
+				// in params so the planner knows the principal/method to try.
+				methods := []string{"GET"}
+				if v2 {
+					if ms := methodsFromProbe(st, allow); len(ms) > 0 {
+						methods = ms
+					}
+				}
+				recorded := false
+				for _, m := range methods {
+					req := pgdb.UpsertEndpointReq{URL: u, Method: m, TaskID: taskID}
+					if v2 {
+						req.Params = []map[string]any{{
+							"name": "_discovery", "in": "meta",
+							"value": fmt.Sprintf("host-discovered status=%d allow=%q", st, allow),
+						}}
+					}
+					if _, err := e.m.assets.UpsertEndpoint(req); err == nil {
+						recorded = true
+					}
+				}
+				if !recorded {
+					return
+				}
+				_ = e.m.assets.AddAutoScope(taskID, "endpoint", "", u, "") // host already scoped; belt-and-suspenders
+				mu.Lock()
+				hits++
+				if !foundPaths["/"+c] {
+					foundPaths["/"+c] = true
+					newHitPaths = append(newHitPaths, "/"+c)
+				}
+				mu.Unlock()
+			}(c)
+		}
+		wg.Wait()
+		totalHits += hits
+		log.Printf("[discovery] task %s host %s pass %d/%d: %d candidates, %d probed, %d live routes (catch-all=%v) sampleErr=%q sample2xx=%q", t.ID, host, pass, passes, len(cands), probed, hits, catchAll, sampleErr, sample2xx)
+		if hits > 0 {
+			t.Notify()
+		}
+		// Re-seed the next pass from newly found routes (their own new structure
+		// yields new prefixes/collections to generate from).
+		if len(newHitPaths) == 0 {
+			break
+		}
+		seedPaths = append(append([]string{}, seedPaths...), newHitPaths...)
 	}
-	wg.Wait()
-	log.Printf("[discovery] task %s host %s: %d candidates, %d probed, %d live routes (catch-all=%v) sampleErr=%q sample2xx=%q", t.ID, host, len(cands), probed, hits, catchAll, sampleErr, sample2xx)
-	return hits
+	return totalHits
+}
+
+// methodsFromProbe derives the method(s) a discovered route serves. A 405 with an
+// Allow header lists them; strip the uninteresting ones (OPTIONS/HEAD) and prefer
+// a mutating method so the asset reflects how the route is actually used. For any
+// other existence status the method is unknown and GET (the probe) stands.
+func methodsFromProbe(status int, allow string) []string {
+	if status != 405 || strings.TrimSpace(allow) == "" {
+		return nil
+	}
+	skip := map[string]bool{"OPTIONS": true, "HEAD": true}
+	var out []string
+	for _, part := range strings.Split(allow, ",") {
+		m := strings.ToUpper(strings.TrimSpace(part))
+		if m == "" || skip[m] {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // discoveryClient builds an http.Client routed through the recording proxy and
@@ -274,21 +368,21 @@ func (e *Engine) discoveryClient() *http.Client {
 	return &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-// discoveryProbe issues one GET and returns (status, bodyLen, errString). status 0 = error.
-func discoveryProbe(ctx context.Context, client *http.Client, u string) (int, int, string) {
+// discoveryProbe issues one GET and returns (status, bodyLen, allowHeader, errString). status 0 = error.
+func discoveryProbe(ctx context.Context, client *http.Client, u string) (int, int, string, string) {
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(rctx, http.MethodGet, u, nil)
 	if err != nil {
-		return 0, 0, err.Error()
+		return 0, 0, "", err.Error()
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, 0, err.Error()
+		return 0, 0, "", err.Error()
 	}
 	defer resp.Body.Close()
 	n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-	return resp.StatusCode, int(n), ""
+	return resp.StatusCode, int(n), resp.Header.Get("Allow"), ""
 }
 
 var discoveryInteresting = map[int]bool{
