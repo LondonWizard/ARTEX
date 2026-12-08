@@ -55,6 +55,14 @@ func TestRecheckDemotesFindingThatStoppedReproducing(t *testing.T) {
 	// new bundle version (resubmitted) that is now patched -> demoted on recheck
 	_, _ = d.Exec(`UPDATE finding_pocs SET bundle_sha='sha2' WHERE finding_id=$1`, fid)
 	_, _ = d.Exec(`UPDATE replay_receipts SET bundle_sha='sha2', created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 minutes') WHERE replayer<>'warden/recheck'`)
+	// a paused task produces no recheck traffic
+	_, _ = d.Exec(`UPDATE tasks SET paused=1 WHERE id=$1`, tk.ID)
+	rc.pass(context.Background(), 10)
+	_ = d.QueryRow(`SELECT status FROM findings WHERE id=$1`, fid).Scan(&st)
+	if st != db.FindingConfirmed {
+		t.Fatal("recheck ran for a paused task")
+	}
+	_, _ = d.Exec(`UPDATE tasks SET paused=0 WHERE id=$1`, tk.ID)
 	rc.pass(context.Background(), 10)
 	_ = d.QueryRow(`SELECT status FROM findings WHERE id=$1`, fid).Scan(&st)
 	if st != db.FindingPending {

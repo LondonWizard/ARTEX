@@ -78,8 +78,11 @@ func (r *rechecker) pass(ctx context.Context, afterMin int) {
 	pg := r.pg
 	// confirmed findings whose newest receipt is older than afterMin and that were
 	// never re-checked by the warden for this bundle.
+	// Only findings of tasks that are RUNNING: a paused or finished engagement must
+	// produce no target traffic at all (found live: a recheck fired after pause).
 	rows, err := pg.QueryContext(ctx, `SELECT f.id, p.bundle, p.bundle_sha FROM findings f JOIN finding_pocs p ON p.finding_id=f.id
-WHERE f.status='confirmed'
+JOIN tasks t ON t.id=f.task_id
+WHERE f.status='confirmed' AND NOT t.paused AND t.status NOT IN ('done','failed','timeout')
 AND NOT EXISTS (SELECT 1 FROM replay_receipts r WHERE r.finding_id=f.id AND r.bundle_sha=p.bundle_sha AND r.replayer='warden/recheck')
 AND (SELECT MAX(created_at) FROM replay_receipts r WHERE r.finding_id=f.id AND r.bundle_sha=p.bundle_sha) < strftime('%Y-%m-%dT%H:%M:%fZ','now',$1)
 ORDER BY f.id LIMIT 5`, "-"+strconv.Itoa(afterMin)+" minutes")
