@@ -572,7 +572,7 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 }
 
 // sanitizeContentParts repairs chat messages whose content array holds a
-// {"type":"text"} part without a string "text" (seen at scale: MCP/browser tool
+// {"type":"text"} part without a non-empty string "text" (seen at scale: MCP/browser tool
 // results with non-text payloads). Strict providers reject the WHOLE request with
 // 400 "text content parts must carry a string text", and the worker's intent then
 // ends blocked -- 7 intents in the first 10 minutes of the scale run. The part
@@ -607,8 +607,11 @@ func sanitizeContentParts(req *http.Request) {
 			if pm == nil || pm["type"] != "text" {
 				continue
 			}
-			if _, isStr := pm["text"].(string); !isStr {
-				pm["text"] = "(non-text tool output omitted)"
+			// missing, null, non-string, or EMPTY: the last is what an empty tool
+			// output (e.g. a silent shell command) becomes, and strict providers reject
+			// it as "undefined" (root cause confirmed from a failing session transcript).
+			if txt, isStr := pm["text"].(string); !isStr || strings.TrimSpace(txt) == "" {
+				pm["text"] = "(empty output)"
 				fixed++
 			}
 		}

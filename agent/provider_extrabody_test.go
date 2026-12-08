@@ -54,7 +54,7 @@ func TestSanitizeContentPartsFillsMissingText(t *testing.T) {
 	defer srv.Close()
 	t.Setenv("ARTEX_LLM_EXTRA_BODY", "")
 	c, _ := quotaAwareHTTPClient("", "")
-	body := `{"model":"m","messages":[{"role":"tool","content":[{"type":"text"},{"type":"text","text":"ok"},{"type":"image_url","image_url":{"url":"x"}}]}]}`
+	body := `{"model":"m","messages":[{"role":"tool","content":[{"type":"text"},{"type":"text","text":"ok"},{"type":"image_url","image_url":{"url":"x"}},{"type":"text","text":"  "}]}]}`
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/chat/completions", bytes.NewReader([]byte(body)))
 	resp, err := c.Do(req)
 	if err != nil {
@@ -62,7 +62,7 @@ func TestSanitizeContentPartsFillsMissingText(t *testing.T) {
 	}
 	resp.Body.Close()
 	parts := got["messages"].([]any)[0].(map[string]any)["content"].([]any)
-	if parts[0].(map[string]any)["text"] != "(non-text tool output omitted)" || parts[1].(map[string]any)["text"] != "ok" {
+	if parts[0].(map[string]any)["text"] != "(empty output)" || parts[1].(map[string]any)["text"] != "ok" || parts[3].(map[string]any)["text"] != "(empty output)" {
 		t.Fatalf("parts %v", parts)
 	}
 	if parts[2].(map[string]any)["type"] != "image_url" {
