@@ -195,9 +195,12 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 	// visibility) on restart.
 	if _, err := d.Exec(`
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
-VALUES ('browser', 'stdio', 'npx', $1, '{}', false)
+VALUES ('browser', 'stdio', 'playwright-mcp', $1, '{}', true)
 ON CONFLICT (name) DO NOTHING`,
-		`["@playwright/mcp","--headless"]`); err != nil {
+		// U23: ON by default and launched from the preinstalled binary (npx would try
+		// the registry, which the scope gate rightly refuses). The capture toggle
+		// still injects --proxy-server + the MITM CA at runtime.
+		`["--headless","--isolated"]`); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)
 	}
 	// NOTE: the placeholder ScopeSentry data-source MCP (empty URL + empty X-API-Key,
