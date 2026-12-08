@@ -110,6 +110,11 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 			}
 		}
 		injectRequiredHeaders(host, f.Request.Header.Set)
+		if !loadHostLimiter().waitHost(host) {
+			f.Response = &mproxy.Response{StatusCode: 429, Header: http.Header{"Content-Type": {"text/plain"}, "X-ARTEX-Rate-Limit": {host}},
+				Body: []byte("ARTEX politeness limiter: per-host rate cap reached (ARTEX_HOST_RPS); slow down\n")}
+			return
+		}
 	}
 }
 
