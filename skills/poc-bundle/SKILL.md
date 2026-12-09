@@ -17,16 +17,28 @@ fresh account, send your requests, and compare. `submit_poc` does exactly that, 
 2. **Victim objects are created, not assumed.** For IDOR/BOLA create the victim in setup with a
    *second* jar (`"jar":"victim"`), capture its id/secret into vars, then access it from the
    attacker jar. Assert with `var_equals` or `body_contains: "{{victim_secret}}"`.
-3. **Assert the effect, not the status.** `status: 200` proves nothing. Assert the leaked value,
-   the planted secret, the changed balance, the reflected origin with credentials, the
-   `Location` header pointing off-site, the computed `{{7*7}}` = `49` in a template.
+3. **Assert the effect, not the status -- but assert its SHAPE, not a value you only observed.**
+   `status: 200` proves nothing. Prove the leak/change: the reflected origin with credentials, the
+   `Location` header pointing off-site, the computed `{{7*7}}` = `49` in a template. When the proof is
+   leaked data, assert what is STABLE across a fresh deployment -- a column name (`body_contains:
+   "password_hash"`), a secret/token FORMAT (`body_regex: "tok_live_[0-9a-f]{24}"`), the shape of a
+   hash -- NOT a specific high-entropy value (a token, secret, flag, hash, or id) you merely saw in a
+   response. That exact value is per-deployment: an independent triager who resets/reseeds the target
+   gets a DIFFERENT one, so a pinned literal fails for them even though the bug is real (this is the
+   single most common way a true finding fails the independent replay). If you must prove a SPECIFIC
+   value leaked, extract it this run (from an authorized/setup path) into a var and compare with
+   `var_equals` or `body_contains: "{{var}}"`.
 4. **Always a control.** Same request without the exploit ingredient: your own object id, the
    unmodified parameter, no forged token, an allowed origin. The control must NOT satisfy the
    assertions. If submit_poc says CONTROL_PASSED, your assertion is not specific to the bug.
-5. **Never assert state you did not create.** A balance, id or count that existed before your bundle ran
-   (a seeded org's balance, invoice #17) will differ for the next replayer and the proof dies. Top up / create
-   the object in setup, extract its id/value into a var, and assert relations: `var_equals`, `{{var}}` in
-   `body_contains`, or a shape such as `body_regex: "\"balance\":-\\d+"`. submit_poc returns `lint` warnings for this.
+5. **Never assert state you did not create, or a value you only observed.** A balance, id or count that
+   existed before your bundle ran (a seeded org's balance, invoice #17), AND any high-entropy secret/
+   token/flag/hash you read out of a response, will differ for the next replayer (or after a reseed) and
+   the proof dies. Top up / create the object in setup, extract its id/value into a var, and assert
+   relations: `var_equals`, `{{var}}` in `body_contains`, or a shape such as `body_regex:
+   "\"balance\":-\\d+"`. submit_poc returns `lint` warnings for this, and the confirm gate will STRIP a
+   redundant pinned-literal assertion (or refuse to confirm if the whole proof rests on one) -- so write
+   the shape/extracted form yourself and keep the finding.
 6. **Never depend on list position.** Lists grow while you test (other users, other workers, you). If the
    proof reads an item from a list or search, filter it by something unique (`?q=<exact name>`, the object id)
    instead of hoping it is on page 1.

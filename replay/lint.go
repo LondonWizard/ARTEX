@@ -19,13 +19,8 @@ func (b *Bundle) Lint() []string {
 	var warns []string
 	produced := b.producedText()
 	check := func(where, lit string) {
-		if lit == "" || strings.Contains(lit, "{{") {
-			return
-		}
-		for _, tok := range stateLiteral.FindAllString(lit, -1) {
-			if !strings.Contains(produced, tok) {
-				warns = append(warns, fmt.Sprintf("%s asserts literal %q that this bundle never sends or creates; if it is existing account/object state the replay breaks when that state changes -- derive it in setup (extract -> {{var}} / var_equals) or assert its shape with body_regex", where, tok))
-			}
+		for _, tok := range volatileLiterals(lit, produced) {
+			warns = append(warns, fmt.Sprintf("%s asserts literal %q that this bundle never sends or creates; if it is existing account/object or per-deployment state (a seeded balance, a leaked secret/token/flag value) the replay breaks when that state changes or the target is reseeded -- derive it in setup (extract -> {{var}} / var_equals) or assert its shape with body_regex", where, tok))
 		}
 	}
 	all := append([]Assertion{}, b.Assert...)

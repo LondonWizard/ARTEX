@@ -28,7 +28,11 @@ const maxPoCAttempts = 6
 const pocRule = "\n\nREPRODUCIBILITY RULE (U3): a finding is NEVER reported until a machine replay of its PoC bundle " +
 	"returns REPRODUCED. Pass `poc` here, or call submit_poc(finding_id, bundle) right after. The bundle must " +
 	"(1) create or log into FRESH identities in `setup` (no copied cookies/tokens from your session), (2) list the exploit " +
-	"`steps`, (3) `assert` what proves the bug (prefer leaked data/flag text, json_equals, var_equals over bare status codes), " +
+	"`steps`, (3) `assert` what proves the bug over bare status codes, but assert the SHAPE of leaked state, never a specific " +
+	"high-entropy value you merely OBSERVED (a token/secret/flag/hash/id): that value is per-deployment and a fresh " +
+	"independent replay that reseeds the target sees it rotate, so a pinned literal fails there even though the bug is real -- " +
+	"use body_regex for a format (a column name, a tok_/key_ prefix, a hash length), json_equals/var_equals against a " +
+	"value you EXTRACTED this run, or body_contains with a {{var}}, not a frozen observed secret. " +
 	"(4) include a negative `control` (same request without the exploit ingredient) that must NOT satisfy the assertions. " +
 	"Until then the finding stays `pending` and is invisible to reports."
 
@@ -76,9 +80,23 @@ type pocOutcome struct {
 	AttemptMax int              `json:"attempts_max"`
 	Failures   []string         `json:"failures,omitempty"`
 	// Lint lists brittleness warnings (R2) even when the replay passed.
-	Lint  []string `json:"lint,omitempty"`
-	Trace []string `json:"trace,omitempty"`
-	Next  string   `json:"next"`
+	Lint []string `json:"lint,omitempty"`
+	// Hardening records a leg-7 clean-state action: a brittle volatile-literal
+	// assertion stripped (proof re-verified on the robust ones) or held (the proof
+	// rested on an observed value a reseeding replayer would not match).
+	Hardening string   `json:"hardening,omitempty"`
+	Trace     []string `json:"trace,omitempty"`
+	Next      string   `json:"next"`
+}
+
+// pocHardeningEnabled gates the leg-7 PoC clean-state hardening/gate. Default ON;
+// ARTEX_POC_HARDENING=0/off/false/no disables it (for A/B comparison / rollback).
+func pocHardeningEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_POC_HARDENING"))) {
+	case "0", "off", "false", "no":
+		return false
+	}
+	return true
 }
 
 func (t *ToolSet) runPoC(ctx context.Context, findingID int64, bundleRaw json.RawMessage) (*pocOutcome, error) {
@@ -105,16 +123,46 @@ func (t *ToolSet) runPoC(ctx context.Context, findingID int64, bundleRaw json.Ra
 	if err != nil {
 		return nil, err
 	}
+	rctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
+	opt := t.replayOptions()
+	res := replay.Run(rctx, b, opt)
+	// Leg-7 PoC clean-state hardening (the gate-clearer): align ARTEX's confirm
+	// decision with an independent reseeding replayer. A REPRODUCED proof that
+	// rests on a volatile frozen literal -- a secret/flag/token value observed in
+	// THIS run, absent from the bundle's own requests -- is not clean-state robust:
+	// ARTEX replays the same deployment so it still matches, but a scorer that
+	// reseeds the target sees that value rotate and the pinned assertion fails.
+	// Strip such assertions when the proof survives on the robust ones (re-running
+	// so the STORED bundle + its receipt are the clean-state-robust artifact the
+	// scorer replays), and HOLD (do not promote) when the proof rests on them.
+	var hardenNote string
+	var holdBrittle bool
+	if pocHardeningEnabled() && res.Verdict == replay.Reproduced {
+		if brittle := b.BrittleAssertIdx(); len(brittle) > 0 {
+			if robust, why := replay.RobustWithout(b, res, brittle); robust {
+				hb := b.WithoutAsserts(brittle)
+				hres := replay.Run(rctx, hb, opt)
+				if hres.Verdict == replay.Reproduced {
+					b, res = hb, hres
+					hardenNote = fmt.Sprintf("stripped %d brittle assertion(s) that pinned a volatile observed literal; proof holds on the clean-state-robust assertions and was re-verified against the live target", len(brittle))
+				} else {
+					res = hres
+					holdBrittle = true
+					hardenNote = "a brittle volatile-literal assertion was redundant but the clean-state-robust re-run returned " + string(hres.Verdict) + "; not confirmed -- assert the SHAPE (body_regex / column / token prefix) or extract-and-compare instead of pinning an observed value"
+				}
+			} else {
+				holdBrittle = true
+				hardenNote = "reproduction depends on a volatile observed literal (" + why + "); an independent replay that reseeds the target would see it rotate -- assert the SHAPE (body_regex / column / token prefix) or extract-and-compare, do not pin an observed secret/flag/token value"
+			}
+		}
+	}
 	canon, _ := json.Marshal(b)
 	sum := sha256.Sum256(canon)
 	sha := hex.EncodeToString(sum[:])
 	if err := d.SavePoC(ctx, findingID, canon, sha, t.worker); err != nil {
 		return nil, err
 	}
-	rctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
-	defer cancel()
-	opt := t.replayOptions()
-	res := replay.Run(rctx, b, opt)
 	full, _ := json.Marshal(res)
 	ctlFailed := res.Control != nil && !res.Control.Pass && res.Control.Error == ""
 	// U26: a reproduced claim is reviewed by a second model family before it may
@@ -143,19 +191,19 @@ FROM findings f LEFT JOIN finding_report_sections s ON s.finding_id=f.id WHERE f
 	hold := review != nil && !review.Real
 	rc := db.ReplayReceipt{FindingID: findingID, BundleSHA: sha, Verdict: string(res.Verdict), Reason: res.Reason,
 		FreshIdentity: res.FreshJars, Runs: len(res.Runs), ControlFailed: ctlFailed, Egress: res.EgressProxy,
-		Replayer: "artex/" + t.worker, Result: string(full), Hold: hold}
+		Replayer: "artex/" + t.worker, Result: string(full), Hold: hold || holdBrittle}
 	id, promoted, err := d.AddReplayReceipt(ctx, rc)
 	if err != nil {
 		return nil, err
 	}
 	out := &pocOutcome{FindingID: findingID, Verdict: string(res.Verdict), Reason: res.Reason, Promoted: promoted,
-		ReceiptID: id, Attempts: n + 1, AttemptMax: maxPoCAttempts}
+		ReceiptID: id, Attempts: n + 1, AttemptMax: maxPoCAttempts, Hardening: hardenNote}
 	out.Lint = b.Lint()
 	if review != nil {
 		_ = d.SaveReview(ctx, findingID, id, "skeptic/"+review.Model, review.Real, review.Severity, review.Reason)
 		out.Skeptic = review
 	}
-	if res.Verdict == replay.Reproduced {
+	if res.Verdict == replay.Reproduced && !holdBrittle {
 		marker, control := "", ""
 		if len(res.Runs) > 0 && len(res.Runs[0].Exchanges) > 0 {
 			marker = res.Runs[0].Exchanges[len(res.Runs[0].Exchanges)-1].BodyHead
@@ -201,7 +249,12 @@ FROM findings f LEFT JOIN finding_report_sections s ON s.finding_id=f.id WHERE f
 	switch res.Verdict {
 	case replay.Reproduced:
 		out.Next = "done: the finding is confirmed and reportable; do not resubmit"
-		if hold {
+		if hardenNote != "" {
+			out.Next = "confirmed after clean-state hardening -- " + hardenNote + "; do not resubmit"
+		}
+		if holdBrittle {
+			out.Next = "NOT confirmed (clean-state gate): " + hardenNote + ". The finding stays pending; resubmit with a shape/extract-based assertion."
+		} else if hold {
 			out.Next = "REPRODUCED but the independent Skeptic (" + review.Model + ") disputes that it is a vulnerability: " + review.Reason +
 				" -- the finding stays pending. Either prove real impact on another user/tenant/secret (stronger assertions) and resubmit, or record_fact and move on."
 		} else if review != nil && review.Severity != "" && review.Severity != "none" {
