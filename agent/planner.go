@@ -480,6 +480,13 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if routeTriageEnabled() && p.trafficDB != nil {
 		situational += renderRouteTriage(p.trafficDB())
 	}
+	// leg-8: multi-principal / multi-step business-logic CHAIN triage (ARTEX_CHAIN_TRIAGE,
+	// default OFF). Mined read-only from the same captured traffic; groups routes into
+	// resource families and surfaces cross-step/cross-principal chain hypotheses (tier-5).
+	// Empty unless a family carries a chain signal.
+	if chainTriageEnabled() && p.trafficDB != nil {
+		situational += renderChainTriage(p.trafficDB())
+	}
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
 	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入(随 situational),让它只做最后
 	// 目标判定、不产新意图。
