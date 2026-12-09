@@ -45,7 +45,7 @@ func TestMatchWorkerRouteLine_templateMatchAndBOLA(t *testing.T) {
 	})
 	routes := map[string]*triageRoute{"app.test\x00/api/v1/invoices/{id}": r}
 	// a concrete id in the entry must normalize to {id} and match.
-	line := matchWorkerRouteLine(routes, "https://app.test/api/v1/invoices/12", "GET")
+	line := matchWorkerRouteLine(routes, "https://app.test/api/v1/invoices/12", "GET", 0)
 	if !strings.Contains(line, "BROKEN ACCESS CONTROL") {
 		t.Fatalf("expected the BOLA line for the matched route, got %q", line)
 	}
@@ -56,18 +56,52 @@ func TestMatchWorkerRouteLine_hostFilterAndNoSignal(t *testing.T) {
 	// signal (score 0) -> no line.
 	r := buildRoute("app.test", "/public", map[string]map[string][]int{"GET": {"anon": {200}}})
 	routes := map[string]*triageRoute{"app.test\x00/public": r}
-	if l := matchWorkerRouteLine(routes, "https://app.test/public", "GET"); l != "" {
+	if l := matchWorkerRouteLine(routes, "https://app.test/public", "GET", 0); l != "" {
 		t.Fatalf("a no-signal route must yield no line, got %q", l)
 	}
 	// host in the entry that does not match any mined route -> no line.
 	r2 := buildRoute("other.test", "/api/v1/invoices/{id}", map[string]map[string][]int{"GET": {"p1": {200}, "p2": {403}}})
 	routes2 := map[string]*triageRoute{"other.test\x00/api/v1/invoices/{id}": r2}
-	if l := matchWorkerRouteLine(routes2, "https://app.test/api/v1/invoices/5", "GET"); l != "" {
+	if l := matchWorkerRouteLine(routes2, "https://app.test/api/v1/invoices/5", "GET", 0); l != "" {
 		t.Fatalf("host mismatch must yield no line, got %q", l)
 	}
 	// same mined route, matching host -> matches (path-only entry also matches since no host).
-	if l := matchWorkerRouteLine(routes2, "/api/v1/invoices/5", "GET"); !strings.Contains(l, "BROKEN ACCESS CONTROL") {
+	if l := matchWorkerRouteLine(routes2, "/api/v1/invoices/5", "GET", 0); !strings.Contains(l, "BROKEN ACCESS CONTROL") {
 		t.Fatalf("path-only entry should match across hosts, got %q", l)
+	}
+}
+
+func TestMatchWorkerRouteLine_divergenceCap(t *testing.T) {
+	// A WRONG-METHOD route (signal score 45) and a BOLA/divergence route (score 100).
+	// With minScore=0 both yield a line; with minScore=100 (cap) only the divergence
+	// route yields a line -- the weaker-signal intent is left uncapped to explore broadly.
+	wrongMethod := buildRoute("app.test", "/api/v1/files/{id}", map[string]map[string][]int{
+		"GET": {"p1": {405}}, // a 405 -> WRONG METHOD, score 45, no cross-principal divergence
+	})
+	rw := map[string]*triageRoute{"app.test\x00/api/v1/files/{id}": wrongMethod}
+	if l := matchWorkerRouteLine(rw, "/api/v1/files/9", "GET", 0); l == "" {
+		t.Fatal("wrong-method route should yield a line uncapped")
+	}
+	if l := matchWorkerRouteLine(rw, "/api/v1/files/9", "GET", workerDivergenceScore); l != "" {
+		t.Fatalf("cap must drop the sub-divergence (wrong-method) line, got %q", l)
+	}
+	bola := buildRoute("app.test", "/api/v1/invoices/{id}", map[string]map[string][]int{
+		"GET": {"p1": {200}, "p2": {403}},
+	})
+	rb := map[string]*triageRoute{"app.test\x00/api/v1/invoices/{id}": bola}
+	if l := matchWorkerRouteLine(rb, "/api/v1/invoices/3", "GET", workerDivergenceScore); !strings.Contains(l, "BROKEN ACCESS CONTROL") {
+		t.Fatalf("cap must keep the divergence line, got %q", l)
+	}
+}
+
+func TestWorkerTriageDivOnlyToggle(t *testing.T) {
+	t.Setenv("ARTEX_ROUTE_TRIAGE_WORKER_DIVONLY", "")
+	if workerTriageDivOnly() || workerTriageMinScore() != 0 {
+		t.Error("DIVONLY must default OFF (minScore 0)")
+	}
+	t.Setenv("ARTEX_ROUTE_TRIAGE_WORKER_DIVONLY", "1")
+	if !workerTriageDivOnly() || workerTriageMinScore() != workerDivergenceScore {
+		t.Error("DIVONLY=1 must cap minScore to the divergence score")
 	}
 }
 

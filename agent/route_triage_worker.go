@@ -31,6 +31,30 @@ func workerRouteTriageEnabled() bool {
 	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
 }
 
+// workerTriageDivOnly reports whether worker-side delivery is CAPPED to the highest
+// cross-principal-divergence class only (leg-6 card option 3 / leg-8). DEFAULT OFF.
+// The uncapped worker line raised exploitation (found up) but NARROWED the worker so
+// it reached fewer other tier-4 routes -- the per-app t4-reach regression that moved
+// between apps across seeds in the leg-8 opt-1 A/B. Capping the injected line to only
+// BROKEN-ACCESS-CONTROL (cross-principal divergence, signal score 100) routes keeps the
+// high-value hypothesis where the signal is strongest and leaves every weaker-signal
+// intent to explore broadly. ARTEX_ROUTE_TRIAGE_WORKER_DIVONLY=1/true/on enables.
+func workerTriageDivOnly() bool {
+	v := strings.TrimSpace(os.Getenv("ARTEX_ROUTE_TRIAGE_WORKER_DIVONLY"))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
+}
+
+// workerTriageMinScore is the minimum route signal score for a worker-side line:
+// 100 (cross-principal divergence only) when the cap is on, else 0 (any signal).
+const workerDivergenceScore = 100
+
+func workerTriageMinScore() int {
+	if workerTriageDivOnly() {
+		return workerDivergenceScore
+	}
+	return 0
+}
+
 // intentRouteEntry extracts the intent's route entry (URL/path) and HTTP method
 // from its payload (payload.route.{entry,method}). Empty strings on absence.
 func intentRouteEntry(intent *db.Node) (entry, method string) {
@@ -59,7 +83,7 @@ func renderWorkerRouteTriage(tdb *sql.DB, entry, method string) string {
 	if !workerRouteTriageEnabled() || tdb == nil || entry == "" {
 		return ""
 	}
-	line := matchWorkerRouteLine(mineRoutes(tdb), entry, method)
+	line := matchWorkerRouteLine(mineRoutes(tdb), entry, method, workerTriageMinScore())
 	if line == "" {
 		return ""
 	}
@@ -73,7 +97,7 @@ func renderWorkerRouteTriage(tdb *sql.DB, entry, method string) string {
 // carries one), then prefers a route that observed the intent's method, then the
 // highest signal. "" when nothing matches or no match carries a signal. Pure
 // (no DB / env): the testable core of renderWorkerRouteTriage.
-func matchWorkerRouteLine(routes map[string]*triageRoute, entry, method string) string {
+func matchWorkerRouteLine(routes map[string]*triageRoute, entry, method string, minScore int) string {
 	if len(routes) == 0 || entry == "" {
 		return ""
 	}
@@ -98,7 +122,7 @@ func matchWorkerRouteLine(routes map[string]*triageRoute, entry, method string) 
 			continue
 		}
 		line, score := r.signal()
-		if score == 0 {
+		if score == 0 || score < minScore {
 			continue
 		}
 		_, hasMethod := r.methods[method]
