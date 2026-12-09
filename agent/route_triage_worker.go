@@ -25,23 +25,37 @@ import (
 // the leg-7 PoC clean-state hardening still apply to every finding regardless.
 
 // workerRouteTriageEnabled reports whether per-route triage is delivered into the
-// worker launch context. Default OFF; ARTEX_ROUTE_TRIAGE_WORKER=1/true/on enables.
+// worker launch context. Leg 8: DEFAULT ON (capped -- see workerTriageDivOnly). The
+// leg-8 opt-1 A/B (3 seeds x 3 apps) found a real, soundness-clean exploitation gain
+// (ledger found 3->8, overall 12->16, PoC 0.31->0.41) from delivering the per-route
+// line; UNCAPPED it tripped the tier-4-reach gate (over-breadth), but with the
+// divergence-only cap (default on) the capped A/B cleared G1/G2/G3 on all apps with a
+// non-negative effect and a tier-5 on ledger. Disable with ARTEX_ROUTE_TRIAGE_WORKER=
+// 0/off/false/no.
 func workerRouteTriageEnabled() bool {
-	v := strings.TrimSpace(os.Getenv("ARTEX_ROUTE_TRIAGE_WORKER"))
-	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_ROUTE_TRIAGE_WORKER"))) {
+	case "0", "off", "false", "no":
+		return false
+	}
+	return true
 }
 
 // workerTriageDivOnly reports whether worker-side delivery is CAPPED to the highest
-// cross-principal-divergence class only (leg-6 card option 3 / leg-8). DEFAULT OFF.
-// The uncapped worker line raised exploitation (found up) but NARROWED the worker so
-// it reached fewer other tier-4 routes -- the per-app t4-reach regression that moved
-// between apps across seeds in the leg-8 opt-1 A/B. Capping the injected line to only
-// BROKEN-ACCESS-CONTROL (cross-principal divergence, signal score 100) routes keeps the
-// high-value hypothesis where the signal is strongest and leaves every weaker-signal
-// intent to explore broadly. ARTEX_ROUTE_TRIAGE_WORKER_DIVONLY=1/true/on enables.
+// cross-principal-divergence class only (leg-6 card option 3 / leg-8). Leg 8: DEFAULT
+// ON. The uncapped worker line raised exploitation (found up) but NARROWED the worker
+// so it reached fewer other tier-4 routes -- a per-app t4-reach regression that moved
+// between apps across seeds in the leg-8 opt-1 A/B (uncapped failed G3 on people,
+// 6->4). Capping the injected line to only BROKEN-ACCESS-CONTROL (cross-principal
+// divergence, signal score 100) routes keeps the high-value hypothesis where the
+// signal is strongest and leaves every weaker-signal intent to explore broadly; the
+// capped A/B fixed the regression (people t4reach 6->8) and cleared every gate. Set
+// ARTEX_ROUTE_TRIAGE_WORKER_DIVONLY=0/off/false/no for the uncapped (leg-7) behaviour.
 func workerTriageDivOnly() bool {
-	v := strings.TrimSpace(os.Getenv("ARTEX_ROUTE_TRIAGE_WORKER_DIVONLY"))
-	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_ROUTE_TRIAGE_WORKER_DIVONLY"))) {
+	case "0", "off", "false", "no":
+		return false
+	}
+	return true
 }
 
 // workerTriageMinScore is the minimum route signal score for a worker-side line:

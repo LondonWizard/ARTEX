@@ -95,20 +95,22 @@ func TestMatchWorkerRouteLine_divergenceCap(t *testing.T) {
 }
 
 func TestWorkerTriageDivOnlyToggle(t *testing.T) {
+	// leg-8: DIVONLY defaults ON (capped). minScore = divergence score by default.
 	t.Setenv("ARTEX_ROUTE_TRIAGE_WORKER_DIVONLY", "")
-	if workerTriageDivOnly() || workerTriageMinScore() != 0 {
-		t.Error("DIVONLY must default OFF (minScore 0)")
-	}
-	t.Setenv("ARTEX_ROUTE_TRIAGE_WORKER_DIVONLY", "1")
 	if !workerTriageDivOnly() || workerTriageMinScore() != workerDivergenceScore {
-		t.Error("DIVONLY=1 must cap minScore to the divergence score")
+		t.Error("DIVONLY must default ON (minScore = divergence score)")
+	}
+	t.Setenv("ARTEX_ROUTE_TRIAGE_WORKER_DIVONLY", "0")
+	if workerTriageDivOnly() || workerTriageMinScore() != 0 {
+		t.Error("DIVONLY=0 must uncap (minScore 0)")
 	}
 }
 
 func TestWorkerRouteTriageToggle(t *testing.T) {
+	// leg-8: worker-side delivery defaults ON.
 	t.Setenv("ARTEX_ROUTE_TRIAGE_WORKER", "")
-	if workerRouteTriageEnabled() {
-		t.Fatal("default must be OFF")
+	if !workerRouteTriageEnabled() {
+		t.Fatal("default must be ON")
 	}
 	t.Setenv("ARTEX_ROUTE_TRIAGE_WORKER", "1")
 	if !workerRouteTriageEnabled() {
