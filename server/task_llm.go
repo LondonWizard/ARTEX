@@ -573,6 +573,14 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker)     // 操作约束注入 worker(可配置,默认开)
+	// leg-7 worker-side route-exploitation triage (ARTEX_ROUTE_TRIAGE_WORKER): same
+	// read-only traffic DB resolver as the planner; nil when capture is off.
+	wk.SetTrafficDB(func() *sql.DB {
+		if tr := s.m.Traffic(); tr != nil && s.m.TrafficEnabled() {
+			return tr.DB()
+		}
+		return nil
+	})
 	wk.SetReferenceVerifier(s.verifyExperimentReference) // 实验交接的流量引用必须真实存在
 	// 票据01: per-run OOB(Interactsh) 会话工厂。默认启用+公共服务，config.json oob 块可改自建或关闭。
 	if oobOpts := config.OOBOptions().Resolve(); oobOpts.Enabled {

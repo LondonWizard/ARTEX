@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -83,6 +84,9 @@ type Worker struct {
 	// injected into the worker system prompt. Read per run so the settings toggle
 	// takes effect without rebuilding the agent. nil = inject (default).
 	injectConstraints func() bool
+	// trafficDB returns the recording-proxy traffic DB (read-only) for the leg-7
+	// worker-side route-exploitation triage (ARTEX_ROUTE_TRIAGE_WORKER). nil = off.
+	trafficDB func() *sql.DB
 	// nonStreamingFn resolves whether this run uses the non-streaming (Complete)
 	// path. Read per run so a profile/task toggle takes effect without rebuilding
 	// the agent. nil = streaming (default).
@@ -146,6 +150,10 @@ func (w *Worker) maxTokens() int {
 // SetConstraintInject wires a resolver deciding whether this task's operation
 // constraints get injected into the worker system prompt. nil = inject (default).
 func (w *Worker) SetConstraintInject(fn func() bool) { w.injectConstraints = fn }
+
+// SetTrafficDB wires a read-only resolver for the recording-proxy traffic DB, used
+// by the leg-7 worker-side route-exploitation triage (ARTEX_ROUTE_TRIAGE_WORKER).
+func (w *Worker) SetTrafficDB(fn func() *sql.DB) { w.trafficDB = fn }
 
 // SetOOBSessionFactory wires the per-run OOB session factory (nil = OOB 工具不装配).
 func (w *Worker) SetOOBSessionFactory(fn func() (oobSession, func(), error)) { w.oobFactory = fn }
@@ -552,6 +560,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// 意图块 → 意图锚定资产块 → 启动指令，依次追加到 system 尾部（与 constraintBlock 同一套追加法）。
 	sysBody += renderIntentTask(intent)
+	// Leg-7 worker-side triage delivery (ARTEX_ROUTE_TRIAGE_WORKER): the per-route
+	// exploit hypothesis for THIS intent's route, delivered straight to the worker
+	// building the PoC. "" when disabled / no DB / no matching signal.
+	if workerRouteTriageEnabled() && w.trafficDB != nil {
+		if entry, method := intentRouteEntry(intent); entry != "" {
+			sysBody += renderWorkerRouteTriage(w.trafficDB(), entry, method)
+		}
+	}
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {

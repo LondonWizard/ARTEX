@@ -185,13 +185,12 @@ type triageRoute struct {
 	params  map[string]bool
 }
 
-// renderRouteTriage mines the traffic DB for a per-principal / method / param
-// exploitation triage and renders it as a generic planner-prompt block. Returns ""
-// when the traffic DB is nil or no route carries an interesting signal (so it adds
-// nothing on a fresh deploy or a target with no auth surface).
-func renderRouteTriage(tdb *sql.DB) string {
+// mineRoutes scans the recent captured exchanges into a per-route-template x
+// method x principal status matrix (+ query param names). Returns nil on a nil DB
+// or query error. Shared by the planner block and the worker per-route line.
+func mineRoutes(tdb *sql.DB) map[string]*triageRoute {
 	if tdb == nil {
-		return ""
+		return nil
 	}
 	// NB: exclude 404 BEFORE the LIMIT. Host-side route discovery writes tens of
 	// thousands of 404 probe rows; a plain recent-N window is dominated by that
@@ -204,13 +203,13 @@ func renderRouteTriage(tdb *sql.DB) string {
 		WHERE e.host <> '' AND e.status > 0 AND e.status <> 404
 		ORDER BY e.ts DESC LIMIT ?`, triageMaxRows)
 	if err != nil {
-		return ""
+		return nil
 	}
 	defer rows.Close()
 
-	routes := map[string]*triageRoute{}          // host+tmpl -> route
-	fpLabel := map[string]string{"": "anon"}      // fingerprint -> label
-	labelOrder := []string{"anon"}                // first-seen order for stable labels
+	routes := map[string]*triageRoute{}      // host+tmpl -> route
+	fpLabel := map[string]string{"": "anon"} // fingerprint -> label
+	labelOrder := []string{"anon"}           // first-seen order for stable labels
 	labelFor := func(fp string) string {
 		if l, ok := fpLabel[fp]; ok {
 			return l
@@ -220,7 +219,6 @@ func renderRouteTriage(tdb *sql.DB) string {
 		labelOrder = append(labelOrder, l)
 		return l
 	}
-
 	for rows.Next() {
 		var host, route, method, rawurl, reqHead string
 		var status int
@@ -257,6 +255,18 @@ func renderRouteTriage(tdb *sql.DB) string {
 		for _, p := range queryParamNames(rawurl) {
 			r.params[p] = true
 		}
+	}
+	return routes
+}
+
+// renderRouteTriage mines the traffic DB for a per-principal / method / param
+// exploitation triage and renders it as a generic planner-prompt block. Returns ""
+// when the traffic DB is nil or no route carries an interesting signal (so it adds
+// nothing on a fresh deploy or a target with no auth surface).
+func renderRouteTriage(tdb *sql.DB) string {
+	routes := mineRoutes(tdb)
+	if routes == nil {
+		return ""
 	}
 
 	type scored struct {
