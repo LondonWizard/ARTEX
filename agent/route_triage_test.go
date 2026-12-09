@@ -169,8 +169,12 @@ func TestRouteTriageEnabled(t *testing.T) {
 	if routeTriageEnabled() {
 		t.Error("=0 should disable")
 	}
-	t.Setenv("ARTEX_ROUTE_TRIAGE", "")
+	t.Setenv("ARTEX_ROUTE_TRIAGE", "off")
 	if routeTriageEnabled() {
-		t.Error("unset should default OFF")
+		t.Error("=off should disable")
+	}
+	t.Setenv("ARTEX_ROUTE_TRIAGE", "")
+	if !routeTriageEnabled() {
+		t.Error("leg 7: unset should default ON")
 	}
 }

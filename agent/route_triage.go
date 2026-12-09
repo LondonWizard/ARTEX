@@ -32,10 +32,17 @@ import (
 // arm A of the leg-6 A/B leaves it off = byte-identical leg-5 behaviour).
 
 // routeTriageEnabled reports whether the leg-6 route-exploitation triage is on.
-// Default OFF (experimental until measured); set ARTEX_ROUTE_TRIAGE=1 to enable.
+// Leg 7: DEFAULT ON. The leg-7 A/B (on the clean-state-hardened binary) cleared
+// leg-6's lone soundness-gate trip -- false_confirmed 0 in all 8 arms (leg-6 had
+// the LEDGER-10 one), decoy-FP 0, no tier-4 reach regression -- while the
+// exploitation gain survived (found 8->10, PoC-rate 0.381->0.500, seed-robust on
+// ledger). Disable with ARTEX_ROUTE_TRIAGE=0/off/false/no.
 func routeTriageEnabled() bool {
-	v := strings.TrimSpace(os.Getenv("ARTEX_ROUTE_TRIAGE"))
-	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_ROUTE_TRIAGE"))) {
+	case "0", "off", "false", "no":
+		return false
+	}
+	return true
 }
 
 const (
