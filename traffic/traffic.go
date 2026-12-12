@@ -35,6 +35,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/bcyw/artex/db"
 	"github.com/bcyw/artex/scopegate"
+	"github.com/google/uuid"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	_ "modernc.org/sqlite"
 )
@@ -514,6 +515,31 @@ func proxyCausedErr(err error) bool {
 	return false
 }
 
+// trafficIDLegacy restores the pre-Phase-1 traffic-id behaviour when
+// ARTEX_TRAFFIC_ID_LEGACY=1 is set: ids of the form "<unix>-<seq%10000>" and
+// INSERT OR REPLACE. It is the one-flag rollback for the Phase-1 traffic-id fix.
+// Default (unset) = UUIDv7 ids + plain INSERT.
+var trafficIDLegacy = os.Getenv("ARTEX_TRAFFIC_ID_LEGACY") == "1"
+
+// nextTrafficID returns a globally-unique, time-ordered exchange id. UUIDv7's leading
+// 48 bits are the capture time in milliseconds, so the lexicographic order of the id
+// string equals capture order — the `ORDER BY ..., id DESC` recency tiebreak in Get
+// stays a stable total order. The OLD scheme ("<unix>-<seq%10000>") collided whenever
+// the global sequence wrapped 10000 within one second (routine under a large fleet),
+// and INSERT OR REPLACE then silently overwrote a previously captured exchange — the
+// north-star evidence store losing a row. Under the legacy flag the old form is kept.
+// On the astronomically-unlikely UUID RNG error the fallback uses an UNBOUNDED sequence
+// (no modulo), so it is still collision-free, never reintroducing the wrap bug.
+func (t *Traffic) nextTrafficID(now time.Time) string {
+	if trafficIDLegacy {
+		return fmt.Sprintf("%d-%04d", now.Unix(), t.seq.Add(1)%10000)
+	}
+	if id, err := uuid.NewV7(); err == nil {
+		return id.String()
+	}
+	return fmt.Sprintf("%d-%020d", now.UnixNano(), t.seq.Add(1))
+}
+
 // record persists one exchange entirely in SQLite: metadata, bodies and the
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
@@ -525,9 +551,8 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
-	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	id := t.nextTrafficID(now)
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
@@ -554,7 +579,15 @@ func (t *Traffic) record(f *mproxy.Flow) {
 
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+	// Phase 1 (traffic-id UUIDv7 fix): plain INSERT so an id collision ERRORS loudly and
+	// the PRIOR exchange is preserved, instead of INSERT OR REPLACE silently overwriting
+	// captured evidence. With UUIDv7 ids a collision is practically impossible; the legacy
+	// flag restores the old second+seq%10000 id and replace-on-collision behaviour.
+	insertVerb := "INSERT"
+	if trafficIDLegacy {
+		insertVerb = "INSERT OR REPLACE"
+	}
+	res, err := tx.Exec(insertVerb+` INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
 		len(f.Request.Body), len(f.Response.Body))
@@ -568,7 +601,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 		return
 	}
 
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+	if _, err := tx.Exec(insertVerb+` INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`,
 		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", url, err)
@@ -1017,8 +1050,9 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	if strings.EqualFold(strings.TrimSpace(f.Order), "asc") {
 		dir = "ASC"
 	}
-	// id embeds capture timestamp + sequence, so a trailing id DESC makes the order
-	// total and pagination stable even when the sort column has many ties.
+	// id is a time-ordered UUIDv7 (or, under the legacy flag, "<unix>-<seq>"); either way
+	// it is unique and capture-ordered, so a trailing id DESC makes the order total and
+	// pagination stable even when the sort column has many ties.
 	sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges` +
 		where + ` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ? OFFSET ?`
 	qargs := append(append([]any{}, args...), size, page*size)
