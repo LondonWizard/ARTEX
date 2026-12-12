@@ -32,6 +32,18 @@ import (
 // divergence-only cap (default on) the capped A/B cleared G1/G2/G3 on all apps with a
 // non-negative effect and a tier-5 on ledger. Disable with ARTEX_ROUTE_TRIAGE_WORKER=
 // 0/off/false/no.
+// workerBrowserOnlyProbe reports whether the browser-render measurement probe is on
+// (ARTEX_WORKER_BROWSER_ONLY_PROBE=1/true/on). It strips Bash + WebFetch from the
+// worker so the browser MCP is the only way to reach the target — a measurement
+// scaffold for the heavy-regime step_time (leg-06), default OFF.
+func workerBrowserOnlyProbe() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_WORKER_BROWSER_ONLY_PROBE"))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
 func workerRouteTriageEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_ROUTE_TRIAGE_WORKER"))) {
 	case "0", "off", "false", "no":

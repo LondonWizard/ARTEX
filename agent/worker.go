@@ -527,14 +527,56 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
 	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
-	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
+	//
+	// Browser-render probe (ARTEX_WORKER_BROWSER_ONLY_PROBE): to MEASURE the
+	// browser-render component of step_time (design Phase 0/0.5, leg-06), a rational
+	// worker with a general HTTP tool prefers curl/WebFetch over the browser against
+	// an API app (leg-04/05: 0 browser calls, S~130). This probe removes EVERY
+	// non-browser way to reach the target — Bash (curl) AND WebFetch — so the browser
+	// MCP is the only path to see the target, forcing the heavy regime. It is a
+	// measurement scaffold only (default OFF; never for a real campaign — a
+	// tool-starved worker is deliberately handicapped).
+	defaultExcl := []string{"MultiEdit", "Glob", "Grep"}
+	if workerBrowserOnlyProbe() {
+		defaultExcl = append(defaultExcl, "Bash")
+	}
+	base = append(base, defaultToolsExcept(defaultExcl...)...)
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 	// Build WebFetch before provenance wrapping. Letting the SDK append it later
-	// would leave real HTTP reads without a completed activity basis.
-	tools = append(tools, actool.NewWebFetch(actool.WebFetchConfig{Proxy: w.proxyAddr, CACert: w.proxyCACert}))
+	// would leave real HTTP reads without a completed activity basis. The
+	// browser-only probe omits it so the browser MCP is the sole target-reaching tool.
+	if !workerBrowserOnlyProbe() {
+		tools = append(tools, actool.NewWebFetch(actool.WebFetchConfig{Proxy: w.proxyAddr, CACert: w.proxyCACert}))
+	}
 	experimentRun := &experimentRun{info: ri, completed: make(map[string]bool)}
 	tools = experimentRun.wrap(tools, graphTools)
+
+	// Browser-render probe, final enforcement: strip EVERY non-browser way to reach
+	// the target by tool NAME, after the full toolset (SDK defaults + graph/host +
+	// AugmentTools MCP) is assembled. leg-06 measured that removing only SDK Bash +
+	// WebFetch is NOT enough: the worker reached the target via the INTERACTIVE SHELL
+	// (shell_open/shell_send -> curl) — a third egress path — and made ZERO browser
+	// calls. The denylist below leaves the browser MCP as the sole target-reaching
+	// tool so the browser-render step_time can be measured. Names mirror
+	// intercept.defaultEnabledTools' network tools.
+	if workerBrowserOnlyProbe() {
+		deny := map[string]bool{
+			"Bash": true, "WebFetch": true, "web_search": true,
+			"shell_open": true, "shell_send": true, "shell_close": true,
+		}
+		kept := tools[:0]
+		var removed []string
+		for _, t := range tools {
+			if deny[t.Name()] {
+				removed = append(removed, t.Name())
+				continue
+			}
+			kept = append(kept, t)
+		}
+		tools = kept
+		log.Printf("[probe] ARTEX_WORKER_BROWSER_ONLY_PROBE on: removed non-browser egress tools %v; %d tools remain (browser MCP is the only target path)", removed, len(tools))
+	}
 
 	// 意图是 worker 的【唯一职责、贯穿整个 run 的不变量】→ 连同启动指令、意图锚定的目标资产
 	// 原始数据一起放进 system prompt：system 每次 run 都重新拼一遍、绝不会被 compaction 压掉，
