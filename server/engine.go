@@ -149,6 +149,13 @@ type Engine struct {
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
 	readiness func() bool
+
+	// Fleet coordination (server/fleetcoord.go). ownerStr identifies this process in
+	// the shared ledger; leaseTokens maps a claimed intent to the fencing token of
+	// the lease we hold. All nil/empty and unused unless ARTEX_FLEET_COORD is on.
+	ownerOnce   sync.Once
+	ownerStr    string
+	leaseTokens sync.Map
 }
 
 type taskRuntime struct {
@@ -1094,12 +1101,20 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 领取后回退失败: %v", name, t.ID, intent.ID, err)
 		}
+		e.fleetRelease(intent.ID) // give the durable lease back (no-op if coord off)
 		return true
 	}
+	// Fleet coordination: hold the lease for the whole run, renew it on an
+	// independent 20s goroutine, and abort this run if it is fenced (reclaimed).
+	// No-op when coordination is off.
+	defer e.fleetRelease(intent.ID)
 	// per-work child context so the planner's kill_work can stop just this work.
 	workCtx, workCancel := context.WithCancelCause(ectx)
 	e.registerWork(intent.ID, workCancel)
 	loopAbort = workCancel
+	if e.coordStore() != nil {
+		go e.fleetHeartbeat(workCtx, intent.ID, func() { workCancel(errWorkStalled) })
+	}
 	wdIntent := intent.ID
 	wd = e.startStallWatch(fmt.Sprintf("task %s intent #%d (%s)", t.ID, intent.ID, name), e.stallAfter(), workCancel, func() {
 		if err := t.Store.TouchIntent(wdIntent); err != nil {
@@ -1390,9 +1405,19 @@ func sleepCtx(ctx context.Context, d time.Duration) (done bool) {
 func (e *Engine) claimNext(t *Task, name string) *db.Node {
 	fr, _ := t.Store.Frontier(20)
 	for _, in := range fr {
+		// Fleet coordination: take the durable, shared lease FIRST so the claim
+		// decision is authoritative in the ledger, not in this process's SQLite
+		// row. ok=false ⇒ another fleet process holds it (or a ledger blip, which
+		// fails closed) ⇒ skip. No-op when coordination is off.
+		if !e.fleetClaim(in.ID) {
+			continue
+		}
 		if ok, _ := t.Store.ClaimIntent(in.ID, name); ok {
 			return in
 		}
+		// Lost/failed the local claim after taking the lease — give the lease back
+		// so another worker can take the intent.
+		e.fleetRelease(in.ID)
 	}
 	return nil
 }

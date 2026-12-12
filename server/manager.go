@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bcyw/artex/agent"
+	"github.com/bcyw/artex/coord"
 	pgdb "github.com/bcyw/artex/db"
 	"github.com/bcyw/artex/enrich"
 	"github.com/bcyw/artex/guard"
@@ -250,6 +251,12 @@ type Manager struct {
 	// Default-deny: nothing is attacked until an operator sets an allow-scope and
 	// enables attack. Attached to the recording proxy; see setupScopeGate.
 	scopeGate *scopegate.Gate
+
+	// coord is the shared Postgres COORDINATION LEDGER (design Phase 1), opened only
+	// when ARTEX_FLEET_COORD is set; nil = single-process path (default). It is a
+	// SEPARATE handle from pg (the legacy SQLite business store) — see
+	// server/fleetcoord.go and the coord package.
+	coord *coord.Store
 }
 
 // Settings keys the UI toggles at runtime.
@@ -386,6 +393,15 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[llmusage] create table: %v", err)
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	// Fleet coordination ledger (design Phase 1). Opened only when
+	// ARTEX_FLEET_COORD is set; a fleet-mode SQLite DSN is refused here (fails the
+	// whole boot — correct: coordination must not silently run on SQLite).
+	coordStore, err := openFleetCoord()
+	if err != nil {
+		pg.Close()
+		return nil, fmt.Errorf("fleet coordination: %w", err)
+	}
+	m.coord = coordStore
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -828,6 +844,9 @@ func (m *Manager) Close() error {
 	defer m.mu.Unlock()
 	if m.traffic != nil {
 		m.traffic.Close()
+	}
+	if m.coord != nil {
+		m.coord.Close()
 	}
 	return m.pg.Close()
 }
