@@ -1189,6 +1189,41 @@ CREATE TABLE IF NOT EXISTS bug_memory_confirmations (
     updated_at DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
 );
 
+-- Phase-1 (design) confirmed-requires-receipt ENFORCEMENT, defense-in-depth.
+-- The 'confirmed' grade is the ONLY grade that satisfies a chain's REQUIRES and
+-- the one thing allowed to drive the auto-exploitation loop; the app layer
+-- (RecordOracleVerdict) only ever elevates with a receipt, but a bug, a direct
+-- write, or a poisoned path must not be able to forge one. These triggers make a
+-- 'confirmed' row WITHOUT a backing receipt fail AT THE DB. The required receipt
+-- is deliberately not just a non-null id: it must be an oracle_receipts row whose
+-- verdict='CONFIRMED' AND negative_control_passed=1 -- i.e. exactly what the
+-- Phase-4 verifier produces. This couples the guard to the verifier's own success
+-- contract rather than pre-empting it with a weaker check.
+CREATE TRIGGER IF NOT EXISTS trg_bmc_confirmed_requires_receipt_ins
+BEFORE INSERT ON bug_memory_confirmations
+FOR EACH ROW WHEN NEW.grade = 'confirmed'
+BEGIN
+    SELECT CASE WHEN NEW.receipt_id IS NULL
+        OR NOT EXISTS (SELECT 1 FROM oracle_receipts r
+                       WHERE r.id = NEW.receipt_id
+                         AND r.verdict = 'CONFIRMED'
+                         AND r.negative_control_passed = 1)
+        THEN RAISE(ABORT, 'confirmed grade requires a CONFIRMED oracle receipt with a passing negative control')
+    END;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_bmc_confirmed_requires_receipt_upd
+BEFORE UPDATE ON bug_memory_confirmations
+FOR EACH ROW WHEN NEW.grade = 'confirmed'
+BEGIN
+    SELECT CASE WHEN NEW.receipt_id IS NULL
+        OR NOT EXISTS (SELECT 1 FROM oracle_receipts r
+                       WHERE r.id = NEW.receipt_id
+                         AND r.verdict = 'CONFIRMED'
+                         AND r.negative_control_passed = 1)
+        THEN RAISE(ABORT, 'confirmed grade requires a CONFIRMED oracle receipt with a passing negative control')
+    END;
+END;
+
 -- R12 crash/failure dead-letter queue. One row per intent that ever ended abnormally (worker error,
 -- watchdog stall, or a process restart while it was running). `failures` counts CONSECUTIVE abnormal
 -- ends and is cleared by a normal end (done/exhausted) or an explicit single rerun. At

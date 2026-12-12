@@ -3,9 +3,12 @@ package db
 import (
 	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 
 	"github.com/bcyw/artex/oracle"
 )
@@ -14,11 +17,53 @@ import (
 // memory corroboration gate (design §2.7). It owns the hash-chained receipt
 // store and the primitive confirmation grade. No LLM is anywhere in this path.
 
-// oracleSigner loads (or on first use mints+persists) the Ed25519 key that signs
-// the receipt chain for THIS datastore. The private seed lives in the data store
-// (vault-encrypted on deployed boxes); the public key travels in every receipt
-// so a receipt verifies without the private key.
+// EnvOracleKeyFile names a file holding the 32-byte Ed25519 signing seed
+// EXTERNAL to the data store. When set, the seed is custodied outside the
+// agent-reachable datastore (design Phase 1b: "oracle key external") — the
+// per-lease action sandbox (R7c) does not mount it, so a popped worker cannot
+// read or forge the signing key. The file is 32 raw bytes or 64 hex chars.
+const EnvOracleKeyFile = "ARTEX_ORACLE_KEY_FILE"
+
+// loadExternalOracleSeed reads the external signing seed if EnvOracleKeyFile is
+// set. ok=false means no external key is configured (use the legacy in-store key).
+// A configured-but-unreadable/malformed key is a hard error: we must NOT silently
+// fall back to minting an in-store key when custody was requested.
+func loadExternalOracleSeed() (seed []byte, ok bool, err error) {
+	path := strings.TrimSpace(os.Getenv(EnvOracleKeyFile))
+	if path == "" {
+		return nil, false, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, true, fmt.Errorf("oracle key file %q: %w", path, err)
+	}
+	raw = []byte(strings.TrimSpace(string(raw)))
+	switch len(raw) {
+	case 32:
+		return raw, true, nil
+	case 64:
+		dec := make([]byte, 32)
+		if _, e := hex.Decode(dec, raw); e != nil {
+			return nil, true, fmt.Errorf("oracle key file %q: not valid hex: %w", path, e)
+		}
+		return dec, true, nil
+	default:
+		return nil, true, fmt.Errorf("oracle key file %q: want 32 raw bytes or 64 hex chars, got %d", path, len(raw))
+	}
+}
+
+// oracleSigner loads the Ed25519 key that signs the receipt chain. Order of
+// custody: (1) an EXTERNAL key file (EnvOracleKeyFile) — custodied outside the
+// data store, the production/fleet posture; (2) else the legacy in-store seed
+// (dev/single-box), minted on first use. The public key travels in every receipt
+// so a receipt verifies without the private key. When an external key is
+// configured, the in-store seed is NEVER read or minted.
 func (d *DB) oracleSigner() (*oracle.Signer, error) {
+	if seed, ok, err := loadExternalOracleSeed(); err != nil {
+		return nil, err
+	} else if ok {
+		return oracle.SignerFromSeed(seed)
+	}
 	var seed []byte
 	err := d.QueryRow(`SELECT seed FROM oracle_signing_key WHERE id = 1`).Scan(&seed)
 	switch {
