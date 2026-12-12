@@ -136,6 +136,98 @@ func (e *Engine) fleetHeartbeat(ctx context.Context, intentID int64, onFenced fu
 	}
 }
 
+// reapInterval is how often the FRONTIER-FROM-LEDGER reaper polls for expired
+// leases. With LeaseTTL=75s, detecting an expiry within one interval keeps the
+// total reclaim time (expiry + detection) under the §7 90s acceptance bound:
+// 75 + 10 = 85s worst case.
+const reapInterval = 10 * time.Second
+
+// StartFleetReaper launches the expiry-driven reaper that REPLACES the boot-global
+// ReclaimRunningIntents when coordination is on (ARCH §9, design Phase 1). It is a
+// no-op when the ledger is off.
+//
+// Why it replaces boot-reclaim: ReclaimOrphanIntents reopens EVERY intent left
+// 'running', on the assumption that a running intent whose process restarted is an
+// orphan. That assumption is TRUE for a single process at boot and FALSE once a
+// fleet shares the frontier — a sibling's live, heartbeating intent is also
+// 'running', and reopening it double-claims live work. The reaper instead reopens
+// an intent ONLY when its lease has passed expiry in the shared ledger (its holder
+// is provably dead), so a live sibling's work is never touched, and reclaim is
+// driven by EXPIRY, not by any process's boot.
+func (e *Engine) StartFleetReaper() {
+	if e.coordStore() == nil {
+		return
+	}
+	e.reaperStop = make(chan struct{})
+	go func() {
+		t := time.NewTicker(reapInterval)
+		defer t.Stop()
+		log.Printf("[coord] FRONTIER-FROM-LEDGER reaper started (interval=%s, lease ttl=%s) — expiry, not boot, reclaims intents", reapInterval, coord.LeaseTTL)
+		for {
+			select {
+			case <-e.reaperStop:
+				return
+			case <-t.C:
+				e.reapExpiredOnce(context.Background())
+			}
+		}
+	}()
+}
+
+// StopFleetReaper stops the reaper goroutine (idempotent; safe when never started).
+func (e *Engine) StopFleetReaper() {
+	e.reaperOnce.Do(func() {
+		if e.reaperStop != nil {
+			close(e.reaperStop)
+		}
+	})
+}
+
+// reapExpiredOnce performs one reaper pass: read the expired-lease set from the
+// shared ledger and hand each corresponding intent back to the frontier. Reopening
+// is idempotent — an intent already reopened (or legitimately settled) by the time
+// the reaper reaches it is a no-op (db.ReclaimExpiredIntent's running-state guard),
+// so a lease that stays expired across several ticks (until the next Claim bumps it)
+// does not re-reopen or re-count. Returns the number reopened and dead-lettered this
+// pass, for the test and for diagnostics.
+func (e *Engine) reapExpiredOnce(ctx context.Context) (reopened, deadLettered int) {
+	cs := e.coordStore()
+	if cs == nil || e.m == nil || e.m.pg == nil {
+		return 0, 0
+	}
+	rctx, cancel := context.WithTimeout(ctx, coordOpTimeout)
+	defer cancel()
+	expired, err := cs.Expired(rctx)
+	if err != nil {
+		log.Printf("[coord] reaper: read expired leases failed: %v", err)
+		return 0, 0
+	}
+	for _, lease := range expired {
+		if lease.Kind != "intent" {
+			continue // only intent leases map to frontier rows today
+		}
+		id, perr := strconv.ParseInt(lease.ID, 10, 64)
+		if perr != nil {
+			log.Printf("[coord] reaper: skip non-numeric intent lease id %q", lease.ID)
+			continue
+		}
+		ro, dl, rerr := e.m.pg.ReclaimExpiredIntent(id)
+		if rerr != nil {
+			log.Printf("[coord] reaper: reclaim intent #%d failed: %v", id, rerr)
+			continue
+		}
+		if ro {
+			reopened++
+			log.Printf("[coord] reaper: intent #%d reopened — holder %s lease expired %s ago", id, lease.Owner, lease.ExpiredFor.Round(time.Second))
+		}
+		if dl {
+			deadLettered++
+			log.Printf("[coord] reaper: intent #%d dead-lettered after repeated expiry (holder %s)", id, lease.Owner)
+		}
+	}
+	return reopened, deadLettered
+}
+
 // fleetRelease gives up the lease when the run settles. Safe to call when the
 // ledger is off or the lease was already lost.
 func (e *Engine) fleetRelease(intentID int64) {

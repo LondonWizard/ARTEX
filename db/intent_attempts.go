@@ -92,6 +92,53 @@ func (s *ExplorationStore) clearDeadLetter(id int64) error {
 	return err
 }
 
+// ReclaimExpiredIntent hands ONE intent — named by id because its coordination lease EXPIRED — back
+// to the frontier, counting the expiry as one abnormal end of that intent, and dead-lettering a
+// deterministic crasher after IntentDeadLetterAfter consecutive ends (identical accounting to the
+// boot-global ReclaimRunningIntents, but scoped to a single id).
+//
+// This is the FRONTIER-FROM-LEDGER reaper's write half (design Phase 1, ARCH §9). The boot-global
+// reclaim assumes "every running intent is an orphan", which is TRUE for a single process at boot but
+// FALSE once a fleet shares the frontier: a sibling's live, heartbeating intent is also 'running'.
+// Here the caller has already proven the intent's holder is dead — its lease passed expiry in the
+// shared coord ledger — so reopening is safe and never touches a live sibling's work.
+//
+// It reopens only a row still in state='running' (the WHERE guard), so a concurrent legitimate
+// settle (running->done) that lands first makes this a no-op: outcome booleans are false, no state is
+// forced. Returns (reopened, deadLettered); both false when the intent was not a running intent.
+func (d *DB) ReclaimExpiredIntent(id int64) (reopened bool, deadLettered bool, err error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return false, false, err
+	}
+	defer tx.Rollback()
+	var expID int64
+	row := tx.QueryRow(`SELECT exploration_id FROM exploration_nodes WHERE id=$1 AND kind='intent' AND state='running'`, id)
+	switch scanErr := row.Scan(&expID); {
+	case scanErr == sql.ErrNoRows:
+		// Not a running intent (already settled, reopened, or never existed) — nothing to reclaim.
+		return false, false, nil
+	case scanErr != nil:
+		return false, false, scanErr
+	}
+	const why = "coordination lease expired while the intent was running"
+	n, err := noteFailure(tx, id, why)
+	if err != nil {
+		return false, false, err
+	}
+	if n >= IntentDeadLetterAfter {
+		if err := (&ExplorationStore{db: d, expID: expID}).deadLetter(tx, id, n, why); err != nil {
+			return false, false, err
+		}
+		return false, true, tx.Commit()
+	}
+	if _, err := tx.Exec(`UPDATE exploration_nodes SET state='open', owner='', completed_at=NULL, blocked_reason=NULL, updated_at=now()
+WHERE id=$1 AND kind='intent' AND state='running'`, id); err != nil {
+		return false, false, err
+	}
+	return true, false, tx.Commit()
+}
+
 // ReclaimRunningIntents hands every intent left 'running' by a dead process back to the frontier,
 // counting the restart as one abnormal end of that intent. An intent whose consecutive count reaches
 // IntentDeadLetterAfter is dead-lettered instead (a deterministic crasher stops being re-run on every

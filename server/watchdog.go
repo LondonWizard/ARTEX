@@ -132,8 +132,19 @@ func (e *Engine) noteStall(intentID int64) int {
 
 // ReclaimOrphanIntents reopens every intent left 'running' by a previous
 // process. Called once at engine start, before any worker claims.
+//
+// Fleet mode (ARTEX_FLEET_COORD) REPLACES this boot-global reclaim with the
+// expiry-driven reaper: the "all running intents are orphans" assumption is unsafe
+// once a fleet shares the frontier (a live sibling's intent is also 'running'), so
+// when coordination is on we start the reaper — which reopens an intent only after
+// its lease expires in the shared ledger — and do NOT force-reopen every running
+// row at boot.
 func (e *Engine) ReclaimOrphanIntents() {
 	if e == nil || e.m == nil || e.m.pg == nil {
+		return
+	}
+	if e.coordStore() != nil {
+		e.StartFleetReaper()
 		return
 	}
 	// R12: the restart counts as one abnormal end per intent; a deterministic crasher is dead-lettered.

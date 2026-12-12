@@ -156,6 +156,10 @@ type Engine struct {
 	ownerOnce   sync.Once
 	ownerStr    string
 	leaseTokens sync.Map
+	// reaperStop stops the FRONTIER-FROM-LEDGER expiry reaper goroutine (fleetcoord.go).
+	// Nil unless the reaper was started (ARTEX_FLEET_COORD on). Closed once by StopFleetReaper.
+	reaperOnce sync.Once
+	reaperStop chan struct{}
 }
 
 type taskRuntime struct {
