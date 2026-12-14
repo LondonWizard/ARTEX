@@ -82,13 +82,20 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	host := f.Request.URL.Hostname()
 	g := s.t.gate
 	if g != nil {
+		if g.Strict() {
+			for k := range f.Request.Header {
+				if strings.HasPrefix(strings.ToLower(k), "x-artex-") {
+					f.Request.Header.Del(k)
+				}
+			}
+		}
 		if ok, reason := g.Allow(host); !ok {
 			s.t.blocked.Add(1)
 			body := fmt.Sprintf("ARTEX scope gate: request to %q refused — %s\n", host, reason)
 			f.Response = &mproxy.Response{
 				StatusCode: 403,
 				Header: http.Header{
-					"Content-Type":        {"text/plain; charset=utf-8"},
+					"Content-Type":         {"text/plain; charset=utf-8"},
 					"X-ARTEX-Scope-Block":  {host},
 					"X-ARTEX-Block-Reason": {reason},
 				},

@@ -42,13 +42,27 @@ RUN CGO_ENABLED=0 go build -tags embedui -trimpath \
       -ldflags "-s -w -buildid= -X main.version=${ARTEX_VERSION#v}" \
       -o /out/artex ./cmd/artex
 
+# ── P-1 containment runtime: bubblewrap >=0.12.0 ─────
+FROM debian:bookworm-slim AS bwrapbuild
+ARG BWRAP_COMMIT=2a76602a8c71f36c1527cf9fc3417d9149822e0c
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates git gcc meson ninja-build pkg-config libcap-dev libselinux1-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone --filter=blob:none https://github.com/containers/bubblewrap.git /src/bubblewrap \
+    && git -C /src/bubblewrap checkout ${BWRAP_COMMIT} \
+    && meson setup /build /src/bubblewrap --buildtype=release -Dtests=false \
+    && meson compile -C /build
+
 # ── 运行时基础层（两种方式共用）─────────────────────
 FROM python:3.12-slim-bookworm AS runtime
+COPY --from=bwrapbuild /build/bwrap /usr/bin/bwrap
+RUN bwrap --version | grep -q '^bubblewrap 0\.12\.0$'
 # 常用工具：ripgrep / curl / vim，加一批 recon 常备件（按需增删）。
 # Node 从 NodeSource 装 22.x：bookworm 自带的 apt nodejs 是 18，Playwright 要求 >=20。
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
+      iproute2 nftables libcap2 libselinux1 \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*

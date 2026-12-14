@@ -27,9 +27,11 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -37,11 +39,24 @@ import (
 // EnvEnable turns the sandbox on. Unset/0 = disabled.
 const EnvEnable = "ARTEX_FLEET_SANDBOX"
 
+// ErrContainmentUnproven marks a fail-closed refusal at the tool-assembly
+// boundary. Callers must release the lease and must not retry on the legacy path.
+var ErrContainmentUnproven = errors.New("containment unproven")
+
+// EnabledEnv reports whether the operator requested strict containment. It is
+// deliberately independent of binary discovery: a missing dependency must make
+// startup/tool assembly fail, not silently select the legacy path.
+func EnabledEnv() bool {
+	v := strings.TrimSpace(os.Getenv(EnvEnable))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
+}
+
 // Controller confines target-facing commands. A nil-safe zero value is
 // "disabled"; use New.
 type Controller struct {
-	bwrap   string // resolved bubblewrap path ("" = not found)
-	enabled bool
+	bwrap      string // resolved bubblewrap path ("" = not found)
+	enabled    bool
+	versionErr string
 }
 
 // New builds a Controller. It is enabled only when ARTEX_FLEET_SANDBOX is set AND
@@ -51,9 +66,33 @@ type Controller struct {
 func New() *Controller {
 	c := &Controller{}
 	c.bwrap, _ = exec.LookPath("bwrap")
-	v := strings.TrimSpace(os.Getenv(EnvEnable))
-	c.enabled = (v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")) && c.bwrap != ""
+	c.versionErr = checkBwrapVersion(c.bwrap)
+	c.enabled = EnabledEnv() && c.bwrap != "" && c.versionErr == ""
 	return c
+}
+
+func checkBwrapVersion(path string) string {
+	if path == "" {
+		return "bubblewrap not found"
+	}
+	out, err := exec.Command(path, "--version").Output()
+	if err != nil {
+		return "cannot read bubblewrap version"
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) != 2 || fields[0] != "bubblewrap" {
+		return "unrecognized bubblewrap version"
+	}
+	parts := strings.Split(fields[1], ".")
+	if len(parts) < 2 {
+		return "unrecognized bubblewrap version"
+	}
+	major, e1 := strconv.Atoi(parts[0])
+	minor, e2 := strconv.Atoi(parts[1])
+	if e1 != nil || e2 != nil || major < 0 || minor < 0 || major == 0 && minor < 12 {
+		return "bubblewrap >=0.12.0 required"
+	}
+	return ""
 }
 
 // newForTest builds an enabled controller regardless of the env flag, for tests
@@ -98,7 +137,11 @@ const defaultTimeout = 2 * time.Minute
 // disabled (fail-closed).
 func (c *Controller) Run(ctx context.Context, spec Spec) (stdout, stderr []byte, err error) {
 	if !c.Enabled() {
-		return nil, nil, fmt.Errorf("sandbox: disabled (set %s=1 and install bubblewrap) — refusing to run a target-facing command unconfined", EnvEnable)
+		reason := c.versionErr
+		if reason == "" {
+			reason = "disabled (set " + EnvEnable + "=1)"
+		}
+		return nil, nil, fmt.Errorf("%w: sandbox: %s — refusing to run a target-facing command unconfined", ErrContainmentUnproven, reason)
 	}
 	if len(spec.Argv) == 0 {
 		return nil, nil, fmt.Errorf("sandbox: empty argv")

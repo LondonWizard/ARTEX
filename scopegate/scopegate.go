@@ -24,6 +24,9 @@ import (
 type Entry struct {
 	Kind  string
 	Value string
+	// Owner identifies the company/task (or explicit owned environment) that
+	// authorized this entry. Strict containment refuses entries without one.
+	Owner string
 }
 
 // snapshot is an immutable compiled allow-set. Allow reads it under RLock; Load
@@ -41,8 +44,12 @@ type Gate struct {
 	mu          sync.RWMutex
 	enabled     bool
 	snap        *snapshot
-	ua          string          // stable identifiable User-Agent stamped on egress
-	alwaysAllow map[string]bool // narrow infra allow-list (exact hosts), always permitted
+	ua          string          // legacy identifiable User-Agent; always empty in strict mode
+	alwaysAllow map[string]bool // legacy infra exceptions; ignored in strict mode
+	strict      bool
+	minPrefix4  int
+	minPrefix6  int
+	loadErr     string // strict compile failure: poison the snapshot to deny all
 	// allowLoopback re-enables loopback targets (127.0.0.0/8, ::1, "localhost").
 	// It is OFF by default: ARTEX never attacks its own loopback, and blocking it
 	// is an SSRF-to-self safety net. It exists only so the self-contained smoke
@@ -73,17 +80,62 @@ func (g *Gate) Enabled() bool {
 	return g.enabled
 }
 
-// SetUserAgent sets the stable identifiable User-Agent the proxy stamps on egress.
-func (g *Gate) SetUserAgent(ua string) {
+// Strict reports whether the P-1 fail-closed policy is active.
+func (g *Gate) Strict() bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.strict
+}
+
+// SetStrict enables the P-1 fail-closed policy. The legacy path is unchanged
+// when strict is false. Strict mode ignores infra exceptions and never permits
+// the legacy ARTEX-identifying User-Agent.
+func (g *Gate) SetStrict(strict bool) {
 	g.mu.Lock()
-	g.ua = strings.TrimSpace(ua)
+	g.strict = strict
+	if strict {
+		g.ua = ""
+		if g.minPrefix4 == 0 {
+			g.minPrefix4 = 24
+		}
+		if g.minPrefix6 == 0 {
+			g.minPrefix6 = 64
+		}
+	}
 	g.mu.Unlock()
 }
 
-// UserAgent returns the stable User-Agent, or "" if unset.
+// SetPrefixCaps changes the broadest CIDRs accepted in strict mode. Values of
+// zero restore the defaults (/24 for IPv4, /64 for IPv6).
+func (g *Gate) SetPrefixCaps(v4, v6 int) {
+	if v4 == 0 {
+		v4 = 24
+	}
+	if v6 == 0 {
+		v6 = 64
+	}
+	g.mu.Lock()
+	g.minPrefix4, g.minPrefix6 = v4, v6
+	g.mu.Unlock()
+}
+
+// SetUserAgent is the legacy attribution knob. Strict mode deliberately ignores
+// it: native clients keep their own browser-consistent fingerprint instead.
+func (g *Gate) SetUserAgent(ua string) {
+	g.mu.Lock()
+	if !g.strict {
+		g.ua = strings.TrimSpace(ua)
+	}
+	g.mu.Unlock()
+}
+
+// UserAgent returns the legacy User-Agent, or "" in strict mode.
 func (g *Gate) UserAgent() string {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+	if g.strict {
+		return ""
+	}
 	return g.ua
 }
 
@@ -117,43 +169,98 @@ func (g *Gate) SetAlwaysAllow(hosts []string) {
 	g.mu.Unlock()
 }
 
-// Load atomically replaces the allow-set with one compiled from entries.
-// Invalid entries are skipped. It does NOT change the enabled flag.
-func (g *Gate) Load(entries []Entry) {
+// Load atomically replaces the allow-set. Legacy mode skips invalid entries;
+// strict mode poisons the whole snapshot on any invalid entry (fail closed).
+// It does NOT change the enabled flag.
+func (g *Gate) Load(entries []Entry) { _ = g.load(entries) }
+
+// LoadStrict is Load with the validation error returned to the boot/wiring
+// boundary. On error the gate is left empty and Allow refuses everything.
+func (g *Gate) LoadStrict(entries []Entry) error { return g.load(entries) }
+
+func (g *Gate) load(entries []Entry) error {
+	g.mu.RLock()
+	strict, min4, min6 := g.strict, g.minPrefix4, g.minPrefix6
+	g.mu.RUnlock()
+	s, err := compileSnapshot(entries, strict, min4, min6)
+	g.mu.Lock()
+	if err != nil {
+		g.snap = &snapshot{exactHosts: map[string]bool{}, ips: map[string]bool{}}
+		g.loadErr = err.Error()
+	} else {
+		g.snap = s
+		g.loadErr = ""
+	}
+	g.mu.Unlock()
+	return err
+}
+
+func compileSnapshot(entries []Entry, strict bool, min4, min6 int) (*snapshot, error) {
 	s := &snapshot{exactHosts: map[string]bool{}, ips: map[string]bool{}}
+	if strict && len(entries) == 0 {
+		return nil, fmt.Errorf("strict scope: empty allowlist")
+	}
 	for _, e := range entries {
 		v := strings.TrimSpace(e.Value)
 		if v == "" {
+			if strict {
+				return nil, fmt.Errorf("strict scope: empty value")
+			}
 			continue
+		}
+		if strict && strings.TrimSpace(e.Owner) == "" {
+			return nil, fmt.Errorf("strict scope: %s %q has no ownership attestation", e.Kind, v)
 		}
 		switch strings.ToLower(strings.TrimSpace(e.Kind)) {
 		case "ip":
 			if ip := net.ParseIP(v); ip != nil {
 				s.ips[ip.String()] = true
 				s.raw = append(s.raw, e)
+			} else if strict {
+				return nil, fmt.Errorf("strict scope: invalid IP %q", v)
 			}
 		case "cidr":
-			if _, n, err := net.ParseCIDR(v); err == nil {
+			if ip, n, err := net.ParseCIDR(v); err == nil {
+				if strict {
+					ones, _ := n.Mask.Size()
+					min := min4
+					if ip.To4() == nil {
+						min = min6
+					}
+					if ones < min {
+						return nil, fmt.Errorf("strict scope: CIDR %q broader than /%d", v, min)
+					}
+				}
 				s.cidrs = append(s.cidrs, n)
 				s.raw = append(s.raw, e)
+			} else if strict {
+				return nil, fmt.Errorf("strict scope: invalid CIDR %q", v)
 			}
 		case "domain", "root_domain", "subdomain":
-			if h := normHost(v); h != "" {
+			if h := normHost(v); h != "" && net.ParseIP(h) == nil {
 				s.suffixes = append(s.suffixes, h)
 				s.raw = append(s.raw, e)
+			} else if strict {
+				return nil, fmt.Errorf("strict scope: invalid domain %q", v)
 			}
 		case "host":
 			if h := normHost(v); h != "" {
 				s.exactHosts[h] = true
 				s.raw = append(s.raw, e)
+			} else if strict {
+				return nil, fmt.Errorf("strict scope: invalid host %q", v)
 			}
 		default:
-			// icp / keyword / company / unknown: not a network host, ignored.
+			if strict {
+				return nil, fmt.Errorf("strict scope: non-network kind %q", e.Kind)
+			}
+			// Legacy: icp / keyword / company / unknown are not network hosts.
 		}
 	}
-	g.mu.Lock()
-	g.snap = s
-	g.mu.Unlock()
+	if strict && len(s.raw) == 0 {
+		return nil, fmt.Errorf("strict scope: no usable network entries")
+	}
+	return s, nil
 }
 
 // LoadPermissive parses free-form scope tokens (as from ARTEX_SCOPE or a
@@ -200,15 +307,23 @@ func (g *Gate) Allow(host string) (bool, string) {
 	if bad, why := dangerousTarget(h, g.allowLoopback); bad {
 		return false, why
 	}
+	if g.strict {
+		if ip := net.ParseIP(h); ip != nil && strictBlockedIP(ip) {
+			return false, "strict scope: private/rack/link-local/CGNAT/unspecified address blocked"
+		}
+	}
 	if !g.enabled {
 		return false, "attack disabled: scope gate is off by default — configure an allow-scope and enable it"
 	}
-	if g.alwaysAllow[h] {
-		return true, "infra always-allow"
+	if g.loadErr != "" {
+		return false, "strict scope invalid: " + g.loadErr
 	}
 	s := g.snap
-	if s == nil {
-		return false, "no allow-scope configured"
+	if s == nil || (g.strict && len(s.raw) == 0) {
+		return false, "no owned allow-scope configured"
+	}
+	if !g.strict && g.alwaysAllow[h] {
+		return true, "infra always-allow"
 	}
 	if ip := net.ParseIP(h); ip != nil {
 		if s.ips[ip.String()] {
@@ -236,6 +351,10 @@ func (g *Gate) Allow(host string) (bool, string) {
 type Status struct {
 	Enabled       bool     `json:"enabled"`
 	UserAgent     string   `json:"user_agent"`
+	Strict        bool     `json:"strict"`
+	ScopeError    string   `json:"scope_error,omitempty"`
+	MinPrefix4    int      `json:"min_prefix4,omitempty"`
+	MinPrefix6    int      `json:"min_prefix6,omitempty"`
 	Hosts         int      `json:"hosts"`
 	Suffixes      int      `json:"suffixes"`
 	IPs           int      `json:"ips"`
@@ -249,7 +368,10 @@ type Status struct {
 func (g *Gate) Status() Status {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	st := Status{Enabled: g.enabled, UserAgent: g.ua, AlwaysAllow: len(g.alwaysAllow), AllowLoopback: g.allowLoopback}
+	st := Status{Enabled: g.enabled, Strict: g.strict, ScopeError: g.loadErr, MinPrefix4: g.minPrefix4, MinPrefix6: g.minPrefix6, AlwaysAllow: len(g.alwaysAllow), AllowLoopback: g.allowLoopback}
+	if !g.strict {
+		st.UserAgent = g.ua
+	}
 	if s := g.snap; s != nil {
 		st.Hosts = len(s.exactHosts)
 		st.Suffixes = len(s.suffixes)
@@ -305,6 +427,17 @@ func dangerousTarget(h string, allowLoopback bool) (bool, string) {
 		return true, "loopback blocked (scanner's own host); set ARTEX_SCOPEGATE_ALLOW_LOOPBACK=1 only for self-test"
 	}
 	return false, ""
+}
+
+// strictBlockedIP is the R7b absolute network refusal. It applies even when an
+// operator accidentally allowlists the address; only the explicit self-test
+// loopback affordance above can relax loopback.
+func strictBlockedIP(ip net.IP) bool {
+	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
 }
 
 // normHost lowercases a host, strips any port and a trailing dot, and trims
