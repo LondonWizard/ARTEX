@@ -433,7 +433,7 @@ func dangerousTarget(h string, allowLoopback bool) (bool, string) {
 // operator accidentally allowlists the address; only the explicit self-test
 // loopback affordance above can relax loopback.
 func strictBlockedIP(ip net.IP) bool {
-	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
 		return true
 	}
 	v4 := ip.To4()

@@ -117,6 +117,16 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 			}
 		}
 		injectRequiredHeaders(host, f.Request.Header.Set)
+		if g.Strict() {
+			// Required-header configuration is operator-controlled, but it must
+			// not re-introduce internal correlation/identity headers after the
+			// first scrub.
+			for k := range f.Request.Header {
+				if strings.HasPrefix(strings.ToLower(k), "x-artex-") {
+					f.Request.Header.Del(k)
+				}
+			}
+		}
 		if !loadHostLimiter().waitHost(host) {
 			f.Response = &mproxy.Response{StatusCode: 429, Header: http.Header{"Content-Type": {"text/plain"}, "X-ARTEX-Rate-Limit": {host}},
 				Body: []byte("ARTEX politeness limiter: per-host rate cap reached (ARTEX_HOST_RPS); slow down\n")}

@@ -62,7 +62,7 @@ RUN bwrap --version | grep -q '^bubblewrap 0\.12\.0$'
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
-      iproute2 nftables libcap2 libselinux1 \
+      iproute2 nftables iptables socat tcpdump sudo libcap2 libselinux1 \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*

@@ -1,27 +1,12 @@
 // Package sandbox is the per-lease ACTION-PLANE confinement controller (design
 // §11 R7c) and the scope/SSRF egress policy (R7b).
 //
-// The design splits a session into a poolable REASONING plane (the LLM call,
-// which touches no raw target bytes and holds no rack creds) and a disposable,
-// per-lease ACTION plane (anything that sends bytes to or ingests raw bytes from
-// a target: the HTTP/replay client, the headless browser, any target-facing
-// tool). R7c requires the action plane to run in a confined, disposable sandbox:
-// no rack creds, least privilege, egress restricted to the scope allowlist, torn
-// down at lease end, never inherited by a reclaimed lease.
-//
-// This controller confines a target-facing command with bubblewrap: a cleared
-// environment (no rack creds leak in), a minimal read-only system rootfs (no
-// /home, no secret dirs, no host mounts it does not need), a fresh tmpfs scratch,
-// all namespaces unshared (net/pid/ipc/uts/cgroup), capabilities dropped, and
-// die-with-parent so a crash tears the sandbox down. With the network namespace
-// unshared and no interface configured, a compromised action reaches NOTHING on
-// the network by default (host, sibling, rack, metadata IP all unreachable) —
-// the blast-radius boundary R7c demands. Scope egress (reaching the target via
-// the Mullvad path only) is added on top at deploy time; the fail-closed default
-// here is "no network", never "all networks".
-//
-// Gated behind ARTEX_FLEET_SANDBOX: unset = disabled (Enabled()==false), so the
-// caller runs target-facing tools the legacy way. This is the rollback.
+// The legacy flag-off path is unchanged. With ARTEX_FLEET_SANDBOX enabled every
+// target-facing exec is confined with bubblewrap: cleared environment, minimal
+// rootfs, disposable scratch, dropped capabilities and die-with-parent. The
+// default network posture is netless. ARTEX_NETNS_BROKER adds the per-session
+// netns/veth broker; setup or attestation failure returns ErrContainmentUnproven
+// and never falls back to host networking.
 package sandbox
 
 import (
@@ -31,43 +16,50 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-// EnvEnable turns the sandbox on. Unset/0 = disabled.
 const EnvEnable = "ARTEX_FLEET_SANDBOX"
+const EnvNetnsBroker = "ARTEX_NETNS_BROKER"
 
 // ErrContainmentUnproven marks a fail-closed refusal at the tool-assembly
 // boundary. Callers must release the lease and must not retry on the legacy path.
 var ErrContainmentUnproven = errors.New("containment unproven")
 
-// EnabledEnv reports whether the operator requested strict containment. It is
-// deliberately independent of binary discovery: a missing dependency must make
-// startup/tool assembly fail, not silently select the legacy path.
-func EnabledEnv() bool {
-	v := strings.TrimSpace(os.Getenv(EnvEnable))
+func EnabledEnv() bool { return envTrue(os.Getenv(EnvEnable)) }
+func envTrue(v string) bool {
+	v = strings.TrimSpace(v)
 	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
 }
 
-// Controller confines target-facing commands. A nil-safe zero value is
-// "disabled"; use New.
+// Controller confines target-facing commands. A nil-safe zero value is disabled.
 type Controller struct {
-	bwrap      string // resolved bubblewrap path ("" = not found)
-	enabled    bool
-	versionErr string
+	bwrap          string
+	enabled        bool
+	versionErr     string
+	netnsRequested bool
+
+	mu     sync.Mutex
+	closed bool
+	netns  *netnsState
 }
 
-// New builds a Controller. It is enabled only when ARTEX_FLEET_SANDBOX is set AND
-// bubblewrap is present; otherwise Enabled()==false and Run refuses (fail-closed:
-// a target-facing step that asked for confinement must not silently run
-// unconfined).
 func New() *Controller {
-	c := &Controller{}
+	c := &Controller{netnsRequested: envTrue(os.Getenv(EnvNetnsBroker))}
 	c.bwrap, _ = exec.LookPath("bwrap")
 	c.versionErr = checkBwrapVersion(c.bwrap)
 	c.enabled = EnabledEnv() && c.bwrap != "" && c.versionErr == ""
+	return c
+}
+
+func newForTest() *Controller {
+	c := &Controller{}
+	c.bwrap, _ = exec.LookPath("bwrap")
+	c.enabled = c.bwrap != ""
 	return c
 }
 
@@ -95,68 +87,142 @@ func checkBwrapVersion(path string) string {
 	return ""
 }
 
-// newForTest builds an enabled controller regardless of the env flag, for tests
-// of the confinement mechanism itself.
-func newForTest() *Controller {
-	c := &Controller{}
-	c.bwrap, _ = exec.LookPath("bwrap")
-	c.enabled = c.bwrap != ""
-	return c
-}
-
-// Available reports whether bubblewrap is present (independent of the toggle).
 func (c *Controller) Available() bool { return c != nil && c.bwrap != "" }
-
-// Enabled reports whether confinement is on (toggle set AND bwrap present).
-func (c *Controller) Enabled() bool { return c != nil && c.enabled }
+func (c *Controller) Enabled() bool   { return c != nil && c.enabled }
 
 // Spec describes one confined execution.
 type Spec struct {
-	// Argv is the command + args to run INSIDE the sandbox. argv[0] must resolve
-	// against the read-only system binds (e.g. /bin/sh, /usr/bin/curl).
-	Argv []string
-	// ExtraROBinds are additional host paths to expose read-only (e.g. a vetted
-	// tool directory). Keep this minimal — every bind widens the blast radius.
-	// Credential paths and the data store must NEVER be listed here.
+	Argv         []string
 	ExtraROBinds []string
-	// Stdin is fed to the confined process (optional).
-	Stdin []byte
-	// Timeout bounds the run (0 = a conservative default).
-	Timeout time.Duration
+	WorkDir      string // per-session scratch; the only host path bound read-write
+	Env          []string
+	Stdin        []byte
+	Timeout      time.Duration
+	// Profile is a reviewed capability profile. Empty/default is network-brokered
+	// when configured; static is always netless; net-scan adds CAP_NET_RAW only
+	// inside the per-session netns.
+	Profile string
 }
 
-// defaultSystemBinds is the minimal read-only rootfs: system libraries + CA
-// certs + a resolver config, and nothing under /home, /root, /srv or any secret
-// directory. A target-facing tool gets what it needs to run and not a byte more.
 var defaultSystemBinds = []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ssl", "/etc/alternatives"}
+var defaultSystemFiles = []string{"/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/hosts", "/etc/host.conf", "/etc/gai.conf"}
 
 const defaultTimeout = 2 * time.Minute
 
-// Run executes spec.Argv confined. It returns the combined behaviour via stdout
-// and stderr buffers and the process error. It refuses when the controller is
-// disabled (fail-closed).
-func (c *Controller) Run(ctx context.Context, spec Spec) (stdout, stderr []byte, err error) {
+// Command returns the host executable/argv that enters the configured sandbox.
+// It is used by toolrun to preserve streaming, idle cancellation and output caps.
+func (c *Controller) Command(ctx context.Context, spec Spec) (string, []string, error) {
 	if !c.Enabled() {
 		reason := c.versionErr
 		if reason == "" {
 			reason = "disabled (set " + EnvEnable + "=1)"
 		}
-		return nil, nil, fmt.Errorf("%w: sandbox: %s — refusing to run a target-facing command unconfined", ErrContainmentUnproven, reason)
+		return "", nil, fmt.Errorf("%w: sandbox: %s", ErrContainmentUnproven, reason)
 	}
 	if len(spec.Argv) == 0 {
-		return nil, nil, fmt.Errorf("sandbox: empty argv")
+		return "", nil, fmt.Errorf("sandbox: empty argv")
 	}
+	profile := spec.Profile
+	if profile == "" {
+		profile = "default"
+	}
+	if profile != "default" && profile != "static" && profile != "net-scan" {
+		return "", nil, fmt.Errorf("%w: unsupported sandbox profile %q", ErrContainmentUnproven, profile)
+	}
+	if profile == "net-scan" && !c.netnsRequested {
+		return "", nil, fmt.Errorf("%w: net-scan requires ARTEX_NETNS_BROKER=1", ErrContainmentUnproven)
+	}
+	if spec.WorkDir != "" {
+		if err := validateWorkDir(spec.WorkDir); err != nil {
+			return "", nil, fmt.Errorf("%w: %v", ErrContainmentUnproven, err)
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return "", nil, fmt.Errorf("%w: sandbox controller closed", ErrContainmentUnproven)
+	}
+	if profile != "static" {
+		if err := c.ensureNetnsLocked(ctx); err != nil {
+			return "", nil, err
+		}
+	}
+	useNetns := profile != "static" && c.netns != nil && c.netns.name != ""
+	args := c.bwrapArgs(spec, useNetns)
+	if useNetns {
+		// ip netns exec joins the named namespace BEFORE bwrap; --share-net keeps
+		// it while all other namespaces are still unshared.
+		return "sudo", append([]string{"-n", "/usr/sbin/ip", "netns", "exec", c.netns.name, c.bwrap}, args...), nil
+	}
+	return c.bwrap, args, nil
+}
+
+// ShellCommand preserves the SDK Bash/PTY implementations while making their
+// actual process enter the sandbox. The original command remains one quoted
+// argument to /bin/bash -lc; no target text is interpolated into host argv.
+func (c *Controller) ShellCommand(ctx context.Context, command, workDir string, env []string) (string, error) {
+	name, args, err := c.Command(ctx, Spec{Argv: []string{"/bin/bash", "-lc", command}, WorkDir: workDir, Env: env})
+	if err != nil {
+		return "", err
+	}
+	parts := make([]string, 0, len(args)+1)
+	parts = append(parts, shellQuote(name))
+	for _, a := range args {
+		parts = append(parts, shellQuote(a))
+	}
+	return strings.Join(parts, " "), nil
+}
+
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'" }
+
+func certBinds(env []string) []string {
+	var out []string
+	for _, e := range env {
+		k, v, ok := strings.Cut(e, "=")
+		if !ok || v == "" || !strings.Contains(k, "CA") && k != "SSL_CERT_FILE" && k != "SSLKEYLOGFILE" {
+			continue
+		}
+		if strings.HasPrefix(v, "/") {
+			if st, err := os.Stat(v); err == nil && st.Mode().IsRegular() {
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
+func validateWorkDir(dir string) error {
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("sandbox workdir must be absolute")
+	}
+	clean := filepath.Clean(dir)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = resolved
+	}
+	switch clean {
+	case "/", "/home", "/root", "/srv", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/var", "/opt":
+		return fmt.Errorf("sandbox workdir %q is too broad", clean)
+	}
+	st, err := os.Stat(clean)
+	if err != nil || !st.IsDir() {
+		return fmt.Errorf("sandbox workdir is not an existing directory")
+	}
+	return nil
+}
+
+// Run executes spec.Argv confined and returns bounded-by-caller stdout/stderr.
+func (c *Controller) Run(ctx context.Context, spec Spec) (stdout, stderr []byte, err error) {
 	to := spec.Timeout
 	if to <= 0 {
 		to = defaultTimeout
 	}
 	runCtx, cancel := context.WithTimeout(ctx, to)
 	defer cancel()
-
-	args := c.bwrapArgs(spec)
-	cmd := exec.CommandContext(runCtx, c.bwrap, args...)
-	// A cleared environment is enforced by --clearenv; set nothing here that could
-	// carry a rack secret. Give the confined process a harmless PATH/HOME only.
+	name, args, err := c.Command(runCtx, spec)
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd := exec.CommandContext(runCtx, name, args...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/sbin:/usr/sbin", "HOME=/tmp"}
 	if spec.Stdin != nil {
 		cmd.Stdin = bytes.NewReader(spec.Stdin)
@@ -167,40 +233,103 @@ func (c *Controller) Run(ctx context.Context, spec Spec) (stdout, stderr []byte,
 	return so.Bytes(), se.Bytes(), err
 }
 
-// bwrapArgs builds the bubblewrap command line for a maximally-confined,
-// disposable, netless sandbox. The ordering mirrors the prototype proven on-box.
-func (c *Controller) bwrapArgs(spec Spec) []string {
-	args := []string{
-		"--clearenv",        // no rack creds leak in via env
-		"--unshare-net",     // no network at all: fail-closed, reaches nothing
-		"--unshare-pid",     // cannot see or signal host/sibling processes
-		"--unshare-ipc",     // no shared SysV/POSIX IPC with host or siblings
-		"--unshare-uts",     // own hostname namespace
-		"--unshare-cgroup",  // own cgroup namespace
-		"--die-with-parent", // teardown: parent death kills the sandbox
-		"--new-session",     // no controlling tty to escape onto
-		"--cap-drop", "ALL", // least privilege; bwrap also sets no-new-privs
-		"--proc", "/proc",
-		"--dev", "/dev",
-		"--tmpfs", "/tmp", // fresh, disposable scratch; nothing persists
+func (c *Controller) bwrapArgs(spec Spec, useNetns bool) []string {
+	args := []string{"--clearenv"}
+	if useNetns {
+		args = append(args, "--share-net")
+	} else {
+		args = append(args, "--unshare-net")
 	}
+	args = append(args,
+		"--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup",
+		"--die-with-parent", "--new-session", "--cap-drop", "ALL",
+	)
+	if spec.Profile == "net-scan" {
+		// This capability is never added on the host network path: Command
+		// rejects net-scan unless the per-session netns broker is active.
+		args = append(args, "--cap-add", "CAP_NET_RAW")
+	}
+	args = append(args,
+		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+	)
 	for _, b := range defaultSystemBinds {
-		if _, statErr := os.Stat(b); statErr == nil {
+		if _, err := os.Stat(b); err == nil {
 			args = append(args, "--ro-bind", b, b)
 		}
 	}
-	// A resolver config, read-only, so a tool that does resolve does not error on a
-	// missing file (it still cannot reach DNS — there is no network).
-	if _, statErr := os.Stat("/etc/resolv.conf"); statErr == nil {
-		args = append(args, "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf")
-	}
-	for _, b := range spec.ExtraROBinds {
-		if b == "" {
+	for _, b := range defaultSystemFiles {
+		if useNetns && c.netns != nil && b == "/etc/resolv.conf" && c.netns.resolvFile != "" {
 			continue
 		}
-		args = append(args, "--ro-bind", b, b)
+		if _, err := os.Stat(b); err == nil {
+			args = append(args, "--ro-bind", b, b)
+		}
+	}
+	if useNetns && c.netns != nil && c.netns.resolvFile != "" {
+		args = append(args, "--ro-bind", c.netns.resolvFile, "/etc/resolv.conf")
+	}
+	for _, b := range append(append([]string{}, spec.ExtraROBinds...), certBinds(spec.Env)...) {
+		if b != "" {
+			args = append(args, "--ro-bind", b, b)
+		}
+	}
+	if spec.WorkDir != "" {
+		args = append(args, "--bind", spec.WorkDir, spec.WorkDir, "--chdir", spec.WorkDir)
+	}
+	for _, e := range c.sandboxEnv(spec.Env) {
+		k, v, _ := strings.Cut(e, "=")
+		args = append(args, "--setenv", k, v)
 	}
 	args = append(args, "--")
 	args = append(args, spec.Argv...)
 	return args
+}
+
+var allowedEnv = map[string]bool{
+	"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
+	"http_proxy": true, "https_proxy": true, "all_proxy": true, "no_proxy": true,
+	"SSL_CERT_FILE": true, "CURL_CA_BUNDLE": true, "REQUESTS_CA_BUNDLE": true,
+	"GIT_SSL_CAINFO": true, "NODE_EXTRA_CA_CERTS": true, "NODE_USE_ENV_PROXY": true,
+	"SSLKEYLOGFILE": true, "TERM": true, "LANG": true, "LC_ALL": true,
+}
+
+func (c *Controller) sandboxEnv(env []string) []string {
+	out := []string{"PATH=/usr/bin:/bin:/sbin:/usr/sbin", "HOME=/tmp"}
+	for _, e := range env {
+		k, _, ok := strings.Cut(e, "=")
+		if ok && (allowedEnv[k] || strings.HasPrefix(k, "TOOL_") && len(k) <= 128) {
+			out = append(out, e)
+		}
+	}
+	if c.netns != nil && c.netns.relayURL != "" {
+		proxyKeys := map[string]bool{"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "http_proxy": true, "https_proxy": true, "all_proxy": true, "NO_PROXY": true, "no_proxy": true}
+		filtered := out[:0]
+		for _, e := range out {
+			k, _, _ := strings.Cut(e, "=")
+			if !proxyKeys[k] {
+				filtered = append(filtered, e)
+			}
+		}
+		out = filtered
+		// Always install the relay, even when the caller supplied no proxy
+		// environment. Loopback is the sole bypass for in-netns RPC; '*', host
+		// names, and caller-provided exceptions never survive.
+		out = append(out,
+			"HTTP_PROXY="+c.netns.relayURL, "HTTPS_PROXY="+c.netns.relayURL, "ALL_PROXY="+c.netns.relayURL,
+			"http_proxy="+c.netns.relayURL, "https_proxy="+c.netns.relayURL, "all_proxy="+c.netns.relayURL,
+			"NO_PROXY=127.0.0.1,localhost", "no_proxy=127.0.0.1,localhost",
+		)
+	}
+	return out
+}
+
+// Close tears down the per-session broker. It is idempotent.
+func (c *Controller) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	return c.closeNetnsLocked()
 }

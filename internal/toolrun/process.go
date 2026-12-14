@@ -37,6 +37,12 @@ func (w *outputWriter) Write(p []byte) (int, error) {
 
 // RunCommand always uses an argv vector. No shell, interpolation or eval.
 func RunCommand(ctx context.Context, command string, args []string, tc *actool.ToolContext, idle time.Duration) (actool.Result, error) {
+	return RunCommandWithProfile(ctx, command, args, tc, idle, "")
+}
+
+// RunCommandWithProfile is RunCommand with a fixed, reviewed sandbox profile.
+// The profile is data from the recipe definition, never a model-supplied flag.
+func RunCommandWithProfile(ctx context.Context, command string, args []string, tc *actool.ToolContext, idle time.Duration, profile string) (actool.Result, error) {
 	if tc == nil || tc.WorkingDir == "" {
 		return actool.Errorf("recipe requires a session working directory"), nil
 	}
@@ -55,9 +61,13 @@ func RunCommand(ctx context.Context, command string, args []string, tc *actool.T
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	w := &outputWriter{file: f, last: time.Now(), cancel: cancel}
-	cmd := exec.CommandContext(ctx, command, args...)
+	name, argv, hostEnv, err := ExecArgv(ctx, append([]string{command}, args...), tc.WorkingDir, tc.Env, profile)
+	if err != nil {
+		return actool.Result{}, err
+	}
+	cmd := exec.CommandContext(ctx, name, argv...)
 	cmd.Dir = tc.WorkingDir
-	cmd.Env = append(os.Environ(), tc.Env...)
+	cmd.Env = hostEnv
 	cmd.Stdout = w
 	cmd.Stderr = w
 	cmd.WaitDelay = 2 * time.Second

@@ -17,9 +17,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bcyw/artex/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/bcyw/artex/db"
+	"github.com/bcyw/artex/internal/toolrun"
+	"github.com/bcyw/artex/sandbox"
 )
 
 // 本文件实现自定义工具执行器(docs/自定义工具设计.md)。system=false 的 tools 行按
@@ -343,7 +345,7 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 		ctx, cancel = context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 120000))
 		defer cancel()
 	}
-	return actool.NewBash().Call(ctx, bashIn, tc)
+	return toolrun.CallBash(ctx, bashIn, tc)
 }
 
 // ---------- script(仅 Python):临时文件 + stdin JSON + env ----------
@@ -395,14 +397,19 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	c := exec.CommandContext(runCtx, interp, tmp)
-	c.Dir = workDir
-	c.Env = append(os.Environ(), sessionEnv...) // 会话代理 env
-	for k, v := range params {                  // 标量参数镜像成 TOOL_<NAME>
+	execEnv := append([]string(nil), sessionEnv...)
+	for k, v := range params { // 标量参数镜像成 TOOL_<NAME>
 		if sv, ok := scalarStr(v); ok {
-			c.Env = append(c.Env, "TOOL_"+strings.ToUpper(k)+"="+sv)
+			execEnv = append(execEnv, "TOOL_"+strings.ToUpper(k)+"="+sv)
 		}
 	}
+	name, args, hostEnv, err := toolrun.ExecArgv(runCtx, []string{interp, tmp}, workDir, execEnv, "")
+	if err != nil {
+		return "", err
+	}
+	c := exec.CommandContext(runCtx, name, args...)
+	c.Dir = workDir
+	c.Env = hostEnv
 	pj, _ := json.Marshal(params)
 	c.Stdin = bytes.NewReader(pj) // 参数 JSON 走 stdin
 	out, err := c.CombinedOutput()
@@ -420,6 +427,16 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec httpExec
 	_ = json.Unmarshal(execRaw, &spec)
+	if sandbox.EnabledEnv() {
+		if strings.TrimSpace(spec.Proxy) != "" {
+			return actool.Result{}, fmt.Errorf("%w: custom HTTP proxy override refused", sandbox.ErrContainmentUnproven)
+		}
+		// The recording proxy is the only permitted target-facing transport.
+		spec.UseRecordingProxy = true
+		if s == nil || s.m == nil || s.m.ProxyAddr() == "" {
+			return actool.Result{}, fmt.Errorf("%w: custom HTTP recording proxy unavailable", sandbox.ErrContainmentUnproven)
+		}
+	}
 	method := strings.ToUpper(strings.TrimSpace(spec.Method))
 	if method == "" {
 		method = "GET"
