@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bcyw/artex/sandbox"
 )
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -159,6 +162,15 @@ func TestRunHTTPTool(t *testing.T) {
 	}
 	if out.Status != 201 || !strings.Contains(out.Body, `"ok":true`) {
 		t.Fatalf("response not captured: %+v", out)
+	}
+}
+
+func TestStrictHTTPWithoutSessionControllerFailsClosed(t *testing.T) {
+	t.Setenv("ARTEX_FLEET_SANDBOX", "1")
+	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": "http://203.0.113.1/"})
+	_, err := (&Server{}).runHTTPTool(context.Background(), execRaw, nil, nil)
+	if !errors.Is(err, sandbox.ErrContainmentUnproven) {
+		t.Fatalf("strict HTTP without session controller: %v", err)
 	}
 }
 

@@ -110,7 +110,8 @@ type Spec struct {
 	Timeout      time.Duration
 	// Profile is a reviewed capability profile. Empty/default is network-brokered
 	// when configured; static is always netless; net-scan adds CAP_NET_RAW only
-	// inside the per-session netns.
+	// inside the per-session netns; native-http uses direct scoped TLS without
+	// proxy re-origination and without adding raw capability.
 	Profile string
 }
 
@@ -136,11 +137,11 @@ func (c *Controller) Command(ctx context.Context, spec Spec) (string, []string, 
 	if profile == "" {
 		profile = "default"
 	}
-	if profile != "default" && profile != "static" && profile != "net-scan" {
+	if profile != "default" && profile != "static" && profile != "net-scan" && profile != "native-http" {
 		return "", nil, fmt.Errorf("%w: unsupported sandbox profile %q", ErrContainmentUnproven, profile)
 	}
-	if profile == "net-scan" && !c.netnsRequested {
-		return "", nil, fmt.Errorf("%w: net-scan requires ARTEX_NETNS_BROKER=1", ErrContainmentUnproven)
+	if (profile == "net-scan" || profile == "native-http") && !c.netnsRequested {
+		return "", nil, fmt.Errorf("%w: %s requires ARTEX_NETNS_BROKER=1", ErrContainmentUnproven, profile)
 	}
 	if spec.WorkDir != "" {
 		if err := validateWorkDir(spec.WorkDir); err != nil {
@@ -159,14 +160,16 @@ func (c *Controller) Command(ctx context.Context, spec Spec) (string, []string, 
 	}
 	useNetns := profile != "static" && c.netns != nil && c.netns.name != ""
 	bwrap := c.bwrap
-	if profile == "net-scan" {
+	if profile == "net-scan" || profile == "native-http" {
 		if !useNetns {
-			return "", nil, fmt.Errorf("%w: raw profile has no per-session netns", ErrContainmentUnproven)
+			return "", nil, fmt.Errorf("%w: %s has no per-session netns", ErrContainmentUnproven, profile)
 		}
-		if err := c.admitRawLocked(); err != nil {
+		if err := c.admitDirectLocked(profile == "net-scan"); err != nil {
 			return "", nil, err
 		}
-		bwrap = c.rawBwrap
+		if profile == "net-scan" {
+			bwrap = c.rawBwrap
+		}
 	}
 	args := c.bwrapArgs(spec, useNetns)
 	if useNetns {
@@ -178,18 +181,18 @@ func (c *Controller) Command(ctx context.Context, spec Spec) (string, []string, 
 	return bwrap, args, nil
 }
 
-// admitRawLocked revalidates the trusted tunnel evidence immediately before
-// every raw command. Any failure closes the whole session; there is no retry on
-// the ordinary bwrap profile and no host-network fallback.
-func (c *Controller) admitRawLocked() error {
+// admitDirectLocked revalidates trusted tunnel evidence immediately before
+// every raw or native-direct command. Any failure closes the whole session;
+// there is no retry on the ordinary proxy profile and no host-network fallback.
+func (c *Controller) admitDirectLocked(raw bool) error {
 	var reason error
 	switch {
-	case c.rawBwrap == "":
+	case raw && c.rawBwrap == "":
 		reason = errors.New("dedicated raw bwrap is not configured")
-	case c.rawVersionErr != "":
+	case raw && c.rawVersionErr != "":
 		reason = errors.New(c.rawVersionErr)
 	case c.rawVerify == nil:
-		reason = errors.New("raw tunnel verifier is not configured")
+		reason = errors.New("direct tunnel verifier is not configured")
 	default:
 		reason = c.rawVerify()
 	}
@@ -199,9 +202,33 @@ func (c *Controller) admitRawLocked() error {
 	c.closed = true
 	cleanupErr := c.closeNetnsLocked()
 	if cleanupErr != nil {
-		return fmt.Errorf("%w: raw admission refused: %v (session teardown: %v)", ErrContainmentUnproven, reason, cleanupErr)
+		return fmt.Errorf("%w: direct admission refused: %v (session teardown: %v)", ErrContainmentUnproven, reason, cleanupErr)
 	}
-	return fmt.Errorf("%w: raw admission refused; session closed: %v", ErrContainmentUnproven, reason)
+	return fmt.Errorf("%w: direct admission refused; session closed: %v", ErrContainmentUnproven, reason)
+}
+
+// RecordingProxy returns the guest proxy and its host-side CA file for a
+// controller-mediated HTTP client. The client may connect to the guest proxy,
+// but only the in-netns proxy dials the target. No host target dial is created.
+func (c *Controller) RecordingProxy(ctx context.Context) (proxyURL, caHostFile string, err error) {
+	if !c.Enabled() {
+		return "", "", fmt.Errorf("%w: session recording proxy requires enabled sandbox", ErrContainmentUnproven)
+	}
+	if !c.netnsRequested {
+		return "", "", fmt.Errorf("%w: session recording proxy requires ARTEX_NETNS_BROKER=1", ErrContainmentUnproven)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return "", "", fmt.Errorf("%w: sandbox controller closed", ErrContainmentUnproven)
+	}
+	if err := c.ensureNetnsLocked(ctx); err != nil {
+		return "", "", err
+	}
+	if c.netns == nil || c.netns.relayURL == "" || c.netns.caHostFile == "" {
+		return "", "", fmt.Errorf("%w: session recording proxy is not ready", ErrContainmentUnproven)
+	}
+	return c.netns.relayURL, c.netns.caHostFile, nil
 }
 
 // ShellCommand preserves the SDK Bash/PTY implementations while making their
@@ -315,7 +342,7 @@ func (c *Controller) bwrapArgs(spec Spec, useNetns bool) []string {
 	if useNetns && c.netns != nil && c.netns.resolvFile != "" {
 		args = append(args, "--ro-bind", c.netns.resolvFile, "/etc/resolv.conf")
 	}
-	if useNetns && c.netns != nil && c.netns.caFile != "" && c.netns.caHostFile != "" {
+	if useNetns && spec.Profile != "native-http" && c.netns != nil && c.netns.caFile != "" && c.netns.caHostFile != "" {
 		args = append(args, "--ro-bind", c.netns.caHostFile, c.netns.caFile)
 	}
 	for _, b := range append(append([]string{}, spec.ExtraROBinds...), certBinds(spec.Env)...) {
@@ -326,7 +353,7 @@ func (c *Controller) bwrapArgs(spec Spec, useNetns bool) []string {
 	if spec.WorkDir != "" {
 		args = append(args, "--bind", spec.WorkDir, spec.WorkDir, "--chdir", spec.WorkDir)
 	}
-	for _, e := range c.sandboxEnv(spec.Env) {
+	for _, e := range c.sandboxEnv(spec.Env, spec.Profile) {
 		k, v, _ := strings.Cut(e, "=")
 		args = append(args, "--setenv", k, v)
 	}
@@ -343,7 +370,7 @@ var allowedEnv = map[string]bool{
 	"SSLKEYLOGFILE": true, "TERM": true, "LANG": true, "LC_ALL": true,
 }
 
-func (c *Controller) sandboxEnv(env []string) []string {
+func (c *Controller) sandboxEnv(env []string, profile ...string) []string {
 	out := []string{"PATH=/usr/bin:/bin:/sbin:/usr/sbin", "HOME=/tmp"}
 	for _, e := range env {
 		k, _, ok := strings.Cut(e, "=")
@@ -361,6 +388,11 @@ func (c *Controller) sandboxEnv(env []string) []string {
 			}
 		}
 		out = filtered
+		if len(profile) > 0 && profile[0] == "native-http" {
+			// Native clients terminate TLS themselves. The scoped netns/nft path
+			// and pcap+SSLKEYLOGFILE provide containment/recording without a MITM.
+			return out
+		}
 		// Always install the relay, even when the caller supplied no proxy
 		// environment. Loopback is the sole bypass for in-netns RPC; '*', host
 		// names, and caller-provided exceptions never survive.

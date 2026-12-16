@@ -4,9 +4,12 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -85,6 +88,38 @@ print('raw-sent-3')`
 		t.Fatalf("raw-socket profile failed: %v %s%s", rawRunErr, rawOut, rawErr)
 	}
 	captureFile := c.netns.captureFile
+	if os.Getenv("ARTEX_NETNS_TEST_TUNNEL_LOSS") == "1" {
+		proofPath := os.Getenv("ARTEX_DAITA_ATTESTATION_FILE")
+		proofData, readErr := os.ReadFile(proofPath)
+		if readErr != nil {
+			t.Fatalf("read trusted attestation for tunnel-loss control: %v", readErr)
+		}
+		var proof map[string]any
+		if json.Unmarshal(proofData, &proof) != nil {
+			t.Fatal("decode trusted attestation for tunnel-loss control")
+		}
+		proof["connected"] = false
+		proof["checked_at"] = float64(time.Now().Unix())
+		badData, _ := json.Marshal(proof)
+		badPath := filepath.Join(t.TempDir(), "tunnel-down.json")
+		if writeErr := os.WriteFile(badPath, badData, 0o600); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		t.Setenv("ARTEX_DAITA_ATTESTATION_FILE", badPath)
+		badOut, badErr, badRunErr := c.Run(ctx, Spec{Argv: []string{"/usr/bin/python3", "-c", rawCode, target}, Profile: "net-scan", Timeout: 8 * time.Second})
+		t.Logf("tunnel-loss refusal: err=%v output=%s%s", badRunErr, badOut, badErr)
+		if !errors.Is(badRunErr, ErrContainmentUnproven) || c.netns != nil || !c.closed {
+			t.Fatalf("tunnel loss did not refuse raw and close the live session: err=%v netns=%+v closed=%v", badRunErr, c.netns, c.closed)
+		}
+		if out, listErr := exec.Command("sudo", "-n", "ip", "netns", "list").Output(); listErr == nil && strings.Contains(string(out), name) {
+			t.Fatalf("netns %s survived tunnel-loss refusal: %s", name, out)
+		}
+		_, _, retryErr := c.Run(ctx, Spec{Argv: []string{"/usr/bin/curl", "--max-time", "2", "http://" + target + ":8080/"}, Timeout: 3 * time.Second})
+		if !errors.Is(retryErr, ErrContainmentUnproven) {
+			t.Fatalf("closed session permitted an ordinary-profile retry: %v", retryErr)
+		}
+		t.Logf("post-refusal ordinary-profile retry refused: %v", retryErr)
+	}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}

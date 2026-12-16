@@ -65,6 +65,27 @@ func TestRawAdmissionFailureClosesSession(t *testing.T) {
 	}
 }
 
+func TestNativeHTTPProfileIsDirectWithoutRawOrProxy(t *testing.T) {
+	c := newForTest()
+	c.enabled = true
+	c.netnsRequested = true
+	c.netns = &netnsState{name: "axs-test", relayURL: "http://10.99.64.2:18788", caFile: "/etc/artex-session-ca.pem", caHostFile: "/host/session-ca.pem"}
+	_, args, err := c.Command(context.Background(), Spec{Argv: []string{"/bin/true"}, Profile: "native-http", Env: []string{"HTTP_PROXY=http://untrusted", "SSLKEYLOGFILE=/tmp/native.keys"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, c.bwrap) || strings.Contains(joined, defaultRawBwrap) || strings.Contains(joined, "CAP_NET_RAW") || !strings.Contains(joined, "--share-net") {
+		t.Fatalf("native profile acquired raw capability or wrong executable: %s", joined)
+	}
+	if strings.Contains(joined, "HTTP_PROXY=") || strings.Contains(joined, "HTTPS_PROXY=") || strings.Contains(joined, "ALL_PROXY=") || strings.Contains(joined, "artex-session-ca") {
+		t.Fatalf("native profile retained proxy/session MITM configuration: %s", joined)
+	}
+	if !strings.Contains(joined, "SSLKEYLOGFILE /tmp/native.keys") {
+		t.Fatalf("native keylog evidence was not preserved: %s", joined)
+	}
+}
+
 func TestStaticProfileNeverJoinsSessionNetns(t *testing.T) {
 	c := newForTest()
 	if !c.Available() {

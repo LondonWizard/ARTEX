@@ -47,11 +47,16 @@ output is not the Mullvad interface or whose destination is outside the exact se
 prototype gateway is torrentbox LXC 120 on pve30; its live status must show `Connected`, `DAITA`,
 `Lockdown Mode`, and `wg0-mullvad`. The mainbox rules are not a substitute for this remote policy.
 
-HTTP(S) and ALL_PROXY variables are always set to the per-session recording proxy on the guest
-address. The proxy runs in the same netns and applies the strict scope gate before its own direct
-upstream dial, so recording does not reintroduce a host-NIC path. Its per-session CA is bound into
-clients and installed as the only CA environment override. Caller-supplied proxy and `NO_PROXY`
-exceptions are discarded; only `127.0.0.1,localhost` remains for future in-netns RPC.
+For `default` commands, HTTP(S) and ALL_PROXY variables are always set to the per-session recording
+proxy on the guest address. The proxy runs in the same netns and applies the strict scope gate before
+its own direct upstream dial, so recording does not reintroduce a host-NIC path. Its per-session CA is
+bound into clients and installed as the only CA environment override. Caller-supplied proxy and
+`NO_PROXY` exceptions are discarded; only `127.0.0.1,localhost` remains for future in-netns RPC.
+Strict custom HTTP receives the guest proxy through its session controller, never the manager-global
+proxy. The reviewed `native-http` recipe profile instead removes all proxy/session-CA variables and
+uses the client's own TLS/HTTP2 stack directly in the scoped netns, without CAP_NET_RAW. It requires
+the same fresh 15-second connected/DAITA/lockdown admission and closes the session on loss; recording
+is the veth pcap plus the client's `SSLKEYLOGFILE` in the session scratch directory.
 Raw tools use the scoped netns route and are recorded by the veth pcap. `static` recipes never join
 the session netns. `net-scan` requests CAP_NET_RAW only inside that netns. It uses the dedicated
 `/usr/libexec/artex-bwrap-netns` attachment, never the host-network path; `default` and `static`

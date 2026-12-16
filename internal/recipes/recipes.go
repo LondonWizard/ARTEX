@@ -104,7 +104,7 @@ func (r Recipe) Validate() error {
 		return fmt.Errorf("version, name, command and short_description required")
 	}
 	switch r.SandboxProfile {
-	case "", "default", "static", "net-scan":
+	case "", "default", "static", "net-scan", "native-http":
 	default:
 		return fmt.Errorf("unsupported sandbox_profile %q", r.SandboxProfile)
 	}

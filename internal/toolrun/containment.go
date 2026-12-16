@@ -25,6 +25,16 @@ func controllerFrom(ctx context.Context) *sandbox.Controller {
 	return c
 }
 
+// RecordingProxy binds a controller-mediated HTTP client to this session's
+// guest proxy. Strict custom HTTP uses this instead of the manager-global proxy.
+func RecordingProxy(ctx context.Context) (proxyURL, caHostFile string, err error) {
+	c := controllerFrom(ctx)
+	if c == nil {
+		return "", "", containmentError("HTTP has no per-session controller")
+	}
+	return c.RecordingProxy(ctx)
+}
+
 func containmentError(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", sandbox.ErrContainmentUnproven, fmt.Sprintf(format, args...))
 }

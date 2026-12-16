@@ -233,6 +233,7 @@ type httpExec struct {
 	TimeoutMs         int               `json:"timeout_ms"`
 	Proxy             string            `json:"proxy"`
 	UseRecordingProxy bool              `json:"use_recording_proxy"`
+	caFile            string
 }
 
 func timeoutOr(ms, def int) time.Duration {
@@ -431,11 +432,15 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		if strings.TrimSpace(spec.Proxy) != "" {
 			return actool.Result{}, fmt.Errorf("%w: custom HTTP proxy override refused", sandbox.ErrContainmentUnproven)
 		}
-		// The recording proxy is the only permitted target-facing transport.
-		spec.UseRecordingProxy = true
-		if s == nil || s.m == nil || s.m.ProxyAddr() == "" {
-			return actool.Result{}, fmt.Errorf("%w: custom HTTP recording proxy unavailable", sandbox.ErrContainmentUnproven)
+		// The Go client connects only to this session's guest proxy. The proxy,
+		// not the host client, dials the target from inside the scoped netns.
+		proxyURL, caFile, err := toolrun.RecordingProxy(ctx)
+		if err != nil {
+			return actool.Result{}, err
 		}
+		spec.Proxy = proxyURL
+		spec.UseRecordingProxy = false
+		spec.caFile = caFile
 	}
 	method := strings.ToUpper(strings.TrimSpace(spec.Method))
 	if method == "" {
@@ -477,7 +482,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 // (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
 func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 	proxyStr := strings.TrimSpace(spec.Proxy)
-	var caFile string
+	caFile := spec.caFile
 	if spec.UseRecordingProxy {
 		if addr := s.m.ProxyAddr(); addr != "" {
 			proxyStr = "http://" + addr
