@@ -140,6 +140,17 @@ func brokerBlockedIP(ip net.IP) bool {
 }
 
 func verifyDAITAAttestation() error {
+	return verifyAttestation(120*time.Second, false)
+}
+
+func verifyRawAttestation() error {
+	// Raw admission is deliberately stricter than broker creation. The trusted
+	// producer must refresh connected/interface state at least every 15 seconds;
+	// the gateway's oifname!=wg0-mullvad drop remains the immediate packet guard.
+	return verifyAttestation(15*time.Second, true)
+}
+
+func verifyAttestation(maxAge time.Duration, requireTunnel bool) error {
 	path := strings.TrimSpace(os.Getenv("ARTEX_DAITA_ATTESTATION_FILE"))
 	if path == "" {
 		return fmt.Errorf("ARTEX_DAITA_ATTESTATION_FILE is required")
@@ -149,18 +160,24 @@ func verifyDAITAAttestation() error {
 		return err
 	}
 	var a struct {
-		DAITA     bool    `json:"daita"`
-		Lockdown  bool    `json:"lockdown"`
-		ExitIP    string  `json:"exit_ip"`
-		CheckedAt float64 `json:"checked_at"`
+		Connected        bool    `json:"connected"`
+		MullvadInterface string  `json:"mullvad_interface"`
+		DAITA            bool    `json:"daita"`
+		Lockdown         bool    `json:"lockdown"`
+		ExitIP           string  `json:"exit_ip"`
+		CheckedAt        float64 `json:"checked_at"`
 	}
 	if err := json.Unmarshal(data, &a); err != nil {
 		return err
 	}
-	if !a.DAITA || !a.Lockdown || net.ParseIP(a.ExitIP) == nil {
-		return fmt.Errorf("attestation does not prove DAITA+lockdown+exit")
+	exitIP := net.ParseIP(a.ExitIP)
+	if !a.DAITA || !a.Lockdown || exitIP == nil || brokerBlockedIP(exitIP) {
+		return fmt.Errorf("attestation does not prove DAITA+lockdown+public exit")
 	}
-	if a.CheckedAt <= 0 || mathAbs(float64(time.Now().Unix())-a.CheckedAt) > 120 {
+	if requireTunnel && (!a.Connected || a.MullvadInterface != "wg0-mullvad") {
+		return fmt.Errorf("attestation does not prove connected wg0-mullvad egress")
+	}
+	if a.CheckedAt <= 0 || mathAbs(float64(time.Now().Unix())-a.CheckedAt) > maxAge.Seconds() {
 		return fmt.Errorf("DAITA attestation is stale")
 	}
 	return nil
@@ -464,6 +481,10 @@ func (c *Controller) closeNetnsLocked() error {
 		return nil
 	}
 	c.netns = nil
+	if s.hostLink == "" {
+		// Unit-test states and failures before allocation have no host resources.
+		return nil
+	}
 	killCmd(s.relayCmd)
 	stopCapture(s.captureCmd)
 	if s.captureFile != "" {

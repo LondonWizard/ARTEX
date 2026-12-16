@@ -74,3 +74,43 @@ func TestNetnsConfigAcceptsExplicitOwnedPublicScope(t *testing.T) {
 		t.Fatalf("scope=%v", cfg.scope)
 	}
 }
+
+func TestRawAttestationRequiresFreshConnectedMullvadInterface(t *testing.T) {
+	validNetnsTestEnv(t)
+	path := os.Getenv("ARTEX_DAITA_ATTESTATION_FILE")
+	write := func(a map[string]any) {
+		t.Helper()
+		data, _ := json.Marshal(a)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	valid := map[string]any{"connected": true, "mullvad_interface": "wg0-mullvad", "daita": true, "lockdown": true, "exit_ip": "198.51.100.10", "checked_at": float64(time.Now().Unix())}
+	write(valid)
+	if err := verifyRawAttestation(); err != nil {
+		t.Fatalf("valid raw attestation refused: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"disconnected", func(a map[string]any) { a["connected"] = false }},
+		{"wrong interface", func(a map[string]any) { a["mullvad_interface"] = "eth0" }},
+		{"DAITA off", func(a map[string]any) { a["daita"] = false }},
+		{"lockdown off", func(a map[string]any) { a["lockdown"] = false }},
+		{"private exit", func(a map[string]any) { a["exit_ip"] = "192.168.50.60" }},
+		{"stale", func(a map[string]any) { a["checked_at"] = float64(time.Now().Unix() - 16) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := map[string]any{}
+			for k, v := range valid {
+				a[k] = v
+			}
+			tc.mutate(a)
+			write(a)
+			if err := verifyRawAttestation(); err == nil {
+				t.Fatal("invalid raw attestation accepted")
+			}
+		})
+	}
+}

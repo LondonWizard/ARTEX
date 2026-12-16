@@ -21,3 +21,7 @@ func (c *Controller) ensureNetnsLocked(context.Context) error {
 }
 
 func (c *Controller) closeNetnsLocked() error { return nil }
+
+func verifyRawAttestation() error {
+	return fmt.Errorf("raw netns admission is supported only on Linux")
+}

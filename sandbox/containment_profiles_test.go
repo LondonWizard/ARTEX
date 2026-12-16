@@ -28,6 +28,41 @@ func TestNetScanProfileRequiresBrokerAndAddsOnlyNamespacedRawCapability(t *testi
 	if !strings.Contains(joined, "--cap-add CAP_NET_RAW") || !strings.Contains(joined, "--share-net") {
 		t.Fatalf("net-scan args missing scoped raw capability/netns: %s", joined)
 	}
+	if !strings.Contains(joined, defaultRawBwrap) {
+		t.Fatalf("net-scan did not select the dedicated AppArmor executable: %s", joined)
+	}
+}
+
+func TestDefaultNetnsProfileUsesSharedBwrapWithoutRawCapability(t *testing.T) {
+	c := newForTest()
+	c.enabled = true
+	c.netnsRequested = true
+	c.netns = &netnsState{name: "axs-test", relayURL: "http://10.99.64.1:1234"}
+	_, args, err := c.Command(context.Background(), Spec{Argv: []string{"/bin/true"}, Profile: "default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, c.bwrap) || strings.Contains(joined, defaultRawBwrap) || strings.Contains(joined, "CAP_NET_RAW") {
+		t.Fatalf("default profile acquired raw executable/capability: %s", joined)
+	}
+}
+
+func TestRawAdmissionFailureClosesSession(t *testing.T) {
+	c := newForTest()
+	c.enabled = true
+	c.netnsRequested = true
+	c.netns = &netnsState{name: "axs-test", relayURL: "http://10.99.64.1:1234"}
+	c.rawVerify = func() error { return errors.New("tunnel lost") }
+	_, _, err := c.Command(context.Background(), Spec{Argv: []string{"/bin/true"}, Profile: "net-scan"})
+	if !errors.Is(err, ErrContainmentUnproven) || !c.closed || c.netns != nil {
+		t.Fatalf("raw loss did not fail and close session: err=%v closed=%v netns=%v", err, c.closed, c.netns)
+	}
+	c.rawVerify = func() error { return nil }
+	_, _, err = c.Command(context.Background(), Spec{Argv: []string{"/bin/true"}, Profile: "default"})
+	if !errors.Is(err, ErrContainmentUnproven) {
+		t.Fatalf("closed session permitted non-raw fallback: %v", err)
+	}
 }
 
 func TestStaticProfileNeverJoinsSessionNetns(t *testing.T) {

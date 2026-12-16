@@ -25,6 +25,8 @@ import (
 
 const EnvEnable = "ARTEX_FLEET_SANDBOX"
 const EnvNetnsBroker = "ARTEX_NETNS_BROKER"
+const EnvRawBwrap = "ARTEX_NETNS_RAW_BWRAP"
+const defaultRawBwrap = "/usr/libexec/artex-bwrap-netns"
 
 // ErrContainmentUnproven marks a fail-closed refusal at the tool-assembly
 // boundary. Callers must release the lease and must not retry on the legacy path.
@@ -39,8 +41,11 @@ func envTrue(v string) bool {
 // Controller confines target-facing commands. A nil-safe zero value is disabled.
 type Controller struct {
 	bwrap          string
+	rawBwrap       string
 	enabled        bool
 	versionErr     string
+	rawVersionErr  string
+	rawVerify      func() error
 	netnsRequested bool
 
 	mu     sync.Mutex
@@ -49,15 +54,20 @@ type Controller struct {
 }
 
 func New() *Controller {
-	c := &Controller{netnsRequested: envTrue(os.Getenv(EnvNetnsBroker))}
+	c := &Controller{netnsRequested: envTrue(os.Getenv(EnvNetnsBroker)), rawVerify: verifyRawAttestation}
 	c.bwrap, _ = exec.LookPath("bwrap")
 	c.versionErr = checkBwrapVersion(c.bwrap)
+	c.rawBwrap = strings.TrimSpace(os.Getenv(EnvRawBwrap))
+	if c.rawBwrap == "" {
+		c.rawBwrap = defaultRawBwrap
+	}
+	c.rawVersionErr = checkBwrapVersion(c.rawBwrap)
 	c.enabled = EnabledEnv() && c.bwrap != "" && c.versionErr == ""
 	return c
 }
 
 func newForTest() *Controller {
-	c := &Controller{}
+	c := &Controller{rawBwrap: defaultRawBwrap, rawVerify: func() error { return nil }}
 	c.bwrap, _ = exec.LookPath("bwrap")
 	c.enabled = c.bwrap != ""
 	return c
@@ -148,13 +158,50 @@ func (c *Controller) Command(ctx context.Context, spec Spec) (string, []string, 
 		}
 	}
 	useNetns := profile != "static" && c.netns != nil && c.netns.name != ""
+	bwrap := c.bwrap
+	if profile == "net-scan" {
+		if !useNetns {
+			return "", nil, fmt.Errorf("%w: raw profile has no per-session netns", ErrContainmentUnproven)
+		}
+		if err := c.admitRawLocked(); err != nil {
+			return "", nil, err
+		}
+		bwrap = c.rawBwrap
+	}
 	args := c.bwrapArgs(spec, useNetns)
 	if useNetns {
 		// ip netns exec joins the named namespace BEFORE bwrap; --share-net keeps
-		// it while all other namespaces are still unshared.
-		return "sudo", append([]string{"-n", "/usr/sbin/ip", "netns", "exec", c.netns.name, c.bwrap}, args...), nil
+		// it while all other namespaces are still unshared. The dedicated raw
+		// executable is never selected on the host-network path.
+		return "sudo", append([]string{"-n", "/usr/sbin/ip", "netns", "exec", c.netns.name, bwrap}, args...), nil
 	}
-	return c.bwrap, args, nil
+	return bwrap, args, nil
+}
+
+// admitRawLocked revalidates the trusted tunnel evidence immediately before
+// every raw command. Any failure closes the whole session; there is no retry on
+// the ordinary bwrap profile and no host-network fallback.
+func (c *Controller) admitRawLocked() error {
+	var reason error
+	switch {
+	case c.rawBwrap == "":
+		reason = errors.New("dedicated raw bwrap is not configured")
+	case c.rawVersionErr != "":
+		reason = errors.New(c.rawVersionErr)
+	case c.rawVerify == nil:
+		reason = errors.New("raw tunnel verifier is not configured")
+	default:
+		reason = c.rawVerify()
+	}
+	if reason == nil {
+		return nil
+	}
+	c.closed = true
+	cleanupErr := c.closeNetnsLocked()
+	if cleanupErr != nil {
+		return fmt.Errorf("%w: raw admission refused: %v (session teardown: %v)", ErrContainmentUnproven, reason, cleanupErr)
+	}
+	return fmt.Errorf("%w: raw admission refused; session closed: %v", ErrContainmentUnproven, reason)
 }
 
 // ShellCommand preserves the SDK Bash/PTY implementations while making their

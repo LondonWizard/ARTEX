@@ -29,8 +29,9 @@ Required environment:
   not overlap another routed ARTEX pool.
 - `ARTEX_RECORDING_PROXY_ADDR`: loopback recording proxy address (default `127.0.0.1:8788`).
 - `ARTEX_NETNS_CAPTURE_DIR`: absolute, private directory for pcaps and relay/capture logs.
-- `ARTEX_DAITA_ATTESTATION_FILE`: fresh JSON attestation, no more than 120 seconds old:
-  `{"daita":true,"lockdown":true,"exit_ip":"...","checked_at":<unix-seconds>}`.
+- `ARTEX_DAITA_ATTESTATION_FILE`: fresh JSON attestation, no more than 120 seconds old for broker
+  creation. Raw admission is stricter (15 seconds) and requires the connected/interface fields:
+  `{"connected":true,"mullvad_interface":"wg0-mullvad","daita":true,"lockdown":true,"exit_ip":"...","checked_at":<unix-seconds>}`.
   This file must be produced by a trusted daemon-status check. `mullvad_exit_ip` alone is not DAITA
   proof. The deployment preflight separately compares the live Mullvad echo exit with the proof.
 - Optional `ARTEX_NETNS_DNS`: an explicitly approved DNS IP; only TCP/UDP port 53 to that address
@@ -45,9 +46,28 @@ prototype gateway is torrentbox LXC 120 on pve30; its live status must show `Con
 HTTP(S) and ALL_PROXY variables are always set to the session relay. Caller-supplied proxy and
 `NO_PROXY` exceptions are discarded; only `127.0.0.1,localhost` remains for future in-netns RPC.
 Raw tools use the scoped netns route and are recorded by the veth pcap. `static` recipes never join
-the session netns. `net-scan` requests CAP_NET_RAW only inside that netns; on the mainbox the
-stacked `unpriv_bwrap` AppArmor profile currently denies it, so raw scanning is unavailable there
-and must remain fail-closed until a reviewed profile is deployed.
+the session netns. `net-scan` requests CAP_NET_RAW only inside that netns. It uses the dedicated
+`/usr/libexec/artex-bwrap-netns` attachment, never the host-network path; `default` and `static`
+continue to use `/usr/bin/bwrap` without raw capability.
+
+## Reviewed netns-only raw profile
+
+`apparmor/artex-bwrap-netns` defines a separate `artex_bwrap_netns` setup profile and stacked
+`artex_netns_raw` child. The child permits only `capability net_raw`; it does not include or replace
+`bwrap`/`unpriv_bwrap`. Install or remove it with:
+
+```sh
+deploy/overhaul/apparmor/install-artex-bwrap-netns.sh
+deploy/overhaul/apparmor/install-artex-bwrap-netns.sh --rollback
+```
+
+The installer copies the pinned `/usr/bin/bwrap` binary to the dedicated path and loads only the new
+profile. It never edits the shared profile. `ARTEX_NETNS_RAW_BWRAP` can select a reviewed alternate
+path; the default is the path above. A missing/old binary, missing or stale attestation, disconnected
+tunnel, non-`wg0-mullvad` interface, DAITA/lockdown loss, or non-public exit refuses raw admission and
+closes the entire controller. There is no fallback to ordinary bwrap. The trusted attestation producer
+must refresh at least every 15 seconds during raw work, and the owned gateway must retain its immediate
+`oifname != "wg0-mullvad"` drop so packets fail closed even between admission checks.
 
 ## Evidence and teardown
 
