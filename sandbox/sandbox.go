@@ -315,6 +315,9 @@ func (c *Controller) bwrapArgs(spec Spec, useNetns bool) []string {
 	if useNetns && c.netns != nil && c.netns.resolvFile != "" {
 		args = append(args, "--ro-bind", c.netns.resolvFile, "/etc/resolv.conf")
 	}
+	if useNetns && c.netns != nil && c.netns.caFile != "" && c.netns.caHostFile != "" {
+		args = append(args, "--ro-bind", c.netns.caHostFile, c.netns.caFile)
+	}
 	for _, b := range append(append([]string{}, spec.ExtraROBinds...), certBinds(spec.Env)...) {
 		if b != "" {
 			args = append(args, "--ro-bind", b, b)
@@ -366,6 +369,21 @@ func (c *Controller) sandboxEnv(env []string) []string {
 			"http_proxy="+c.netns.relayURL, "https_proxy="+c.netns.relayURL, "all_proxy="+c.netns.relayURL,
 			"NO_PROXY=127.0.0.1,localhost", "no_proxy=127.0.0.1,localhost",
 		)
+		if c.netns.caFile != "" {
+			caKeys := map[string]bool{"SSL_CERT_FILE": true, "CURL_CA_BUNDLE": true, "REQUESTS_CA_BUNDLE": true, "GIT_SSL_CAINFO": true, "NODE_EXTRA_CA_CERTS": true}
+			filtered := out[:0]
+			for _, e := range out {
+				k, _, _ := strings.Cut(e, "=")
+				if !caKeys[k] {
+					filtered = append(filtered, e)
+				}
+			}
+			out = append(filtered,
+				"SSL_CERT_FILE="+c.netns.caFile, "CURL_CA_BUNDLE="+c.netns.caFile,
+				"REQUESTS_CA_BUNDLE="+c.netns.caFile, "GIT_SSL_CAINFO="+c.netns.caFile,
+				"NODE_EXTRA_CA_CERTS="+c.netns.caFile,
+			)
+		}
 	}
 	return out
 }

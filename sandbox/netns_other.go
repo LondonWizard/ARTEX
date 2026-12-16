@@ -11,6 +11,8 @@ type netnsState struct {
 	name       string
 	relayURL   string
 	resolvFile string
+	caFile     string
+	caHostFile string
 }
 
 func (c *Controller) ensureNetnsLocked(context.Context) error {

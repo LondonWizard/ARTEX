@@ -27,7 +27,11 @@ Required environment:
   scopes refuse. IPv6 broker rules are deliberately not enabled yet; IPv6 input refuses closed.
 - `ARTEX_NETNS_SUBNET`: IPv4 /16–/26 pool for per-session /30s (default `10.99.64.0/18`). It must
   not overlap another routed ARTEX pool.
-- `ARTEX_RECORDING_PROXY_ADDR`: loopback recording proxy address (default `127.0.0.1:8788`).
+- `ARTEX_NETNS_MTU`: session veth MTU, 576–1500 (default `1280`). The conservative default avoids
+  DAITA/Udp2Tcp PMTU blackholes observed with a 1500-byte veth; do not raise it without a path measurement.
+- `ARTEX_NETNS_PROXY_BINARY`: absolute path to the per-session recording proxy (default
+  `/usr/libexec/artex-netns-proxy`). Build/install it with `deploy/overhaul/install-netns-proxy.sh`.
+  The broker starts it after joining the session netns; it is never a host-side upstream service.
 - `ARTEX_NETNS_CAPTURE_DIR`: absolute, private directory for pcaps and relay/capture logs.
 - `ARTEX_DAITA_ATTESTATION_FILE`: fresh JSON attestation, no more than 120 seconds old for broker
   creation. Raw admission is stricter (15 seconds) and requires the connected/interface fields:
@@ -43,8 +47,11 @@ output is not the Mullvad interface or whose destination is outside the exact se
 prototype gateway is torrentbox LXC 120 on pve30; its live status must show `Connected`, `DAITA`,
 `Lockdown Mode`, and `wg0-mullvad`. The mainbox rules are not a substitute for this remote policy.
 
-HTTP(S) and ALL_PROXY variables are always set to the session relay. Caller-supplied proxy and
-`NO_PROXY` exceptions are discarded; only `127.0.0.1,localhost` remains for future in-netns RPC.
+HTTP(S) and ALL_PROXY variables are always set to the per-session recording proxy on the guest
+address. The proxy runs in the same netns and applies the strict scope gate before its own direct
+upstream dial, so recording does not reintroduce a host-NIC path. Its per-session CA is bound into
+clients and installed as the only CA environment override. Caller-supplied proxy and `NO_PROXY`
+exceptions are discarded; only `127.0.0.1,localhost` remains for future in-netns RPC.
 Raw tools use the scoped netns route and are recorded by the veth pcap. `static` recipes never join
 the session netns. `net-scan` requests CAP_NET_RAW only inside that netns. It uses the dedicated
 `/usr/libexec/artex-bwrap-netns` attachment, never the host-network path; `default` and `static`

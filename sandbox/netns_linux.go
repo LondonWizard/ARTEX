@@ -26,6 +26,8 @@ type netnsState struct {
 	hostIP, guestIP           string
 	relayURL                  string
 	relayPort                 int
+	caFile                    string
+	caHostFile                string
 	relayCmd, captureCmd      *exec.Cmd
 	captureFile               string
 	resolvFile                string
@@ -33,11 +35,12 @@ type netnsState struct {
 }
 
 type netnsConfig struct {
-	gateway, hostIf, dns string
-	recordingProxy       string
-	captureDir           string
-	subnet               *net.IPNet
-	scope                []*net.IPNet
+	owner, gateway, hostIf, dns string
+	proxyBinary                 string
+	captureDir                  string
+	mtu                         int
+	subnet                      *net.IPNet
+	scope                       []*net.IPNet
 }
 
 var ifNameRE = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
@@ -47,7 +50,8 @@ func loadNetnsConfig() (netnsConfig, error) {
 	fail := func(format string, args ...any) (netnsConfig, error) {
 		return cfg, fmt.Errorf("%w: netns broker: %s", ErrContainmentUnproven, fmt.Sprintf(format, args...))
 	}
-	if strings.TrimSpace(os.Getenv("ARTEX_SCOPE_OWNER")) == "" {
+	cfg.owner = strings.TrimSpace(os.Getenv("ARTEX_SCOPE_OWNER"))
+	if cfg.owner == "" {
 		return fail("ARTEX_SCOPE_OWNER is required")
 	}
 	cfg.gateway = strings.TrimSpace(os.Getenv("ARTEX_NETNS_GATEWAY"))
@@ -70,6 +74,10 @@ func loadNetnsConfig() (netnsConfig, error) {
 		return fail("ARTEX_NETNS_SUBNET must be an IPv4 /16 through /26 allocation pool")
 	}
 	cfg.subnet = subnet
+	cfg.mtu, err = strconv.Atoi(envDefault("ARTEX_NETNS_MTU", "1280"))
+	if err != nil || cfg.mtu < 576 || cfg.mtu > 1500 {
+		return fail("ARTEX_NETNS_MTU must be an integer from 576 through 1500")
+	}
 	for _, tok := range strings.FieldsFunc(os.Getenv("ARTEX_NETNS_SCOPE"), func(r rune) bool { return r == ',' || r == '\n' || r == ' ' || r == '\t' || r == ';' }) {
 		if !strings.Contains(tok, "/") {
 			if ip := net.ParseIP(tok); ip != nil {
@@ -103,13 +111,9 @@ func loadNetnsConfig() (netnsConfig, error) {
 	if cfg.dns != "" && net.ParseIP(cfg.dns) == nil {
 		return fail("ARTEX_NETNS_DNS must be an IP")
 	}
-	cfg.recordingProxy = strings.TrimSpace(os.Getenv("ARTEX_RECORDING_PROXY_ADDR"))
-	if cfg.recordingProxy == "" {
-		cfg.recordingProxy = "127.0.0.1:8788"
-	}
-	host, _, err := net.SplitHostPort(cfg.recordingProxy)
-	if err != nil || !net.ParseIP(host).IsLoopback() {
-		return fail("recording proxy must be a loopback host:port")
+	cfg.proxyBinary = envDefault("ARTEX_NETNS_PROXY_BINARY", "/usr/libexec/artex-netns-proxy")
+	if !filepath.IsAbs(cfg.proxyBinary) {
+		return fail("ARTEX_NETNS_PROXY_BINARY must be an absolute path")
 	}
 	cfg.captureDir = strings.TrimSpace(os.Getenv("ARTEX_NETNS_CAPTURE_DIR"))
 	if cfg.captureDir == "" || !filepath.IsAbs(cfg.captureDir) {
@@ -227,9 +231,11 @@ func (c *Controller) ensureNetnsLocked(ctx context.Context) error {
 		{"/usr/sbin/ip", []string{"link", "add", st.hostLink, "type", "veth", "peer", "name", st.guestLink}},
 		{"/usr/sbin/ip", []string{"link", "set", st.guestLink, "netns", st.name}},
 		{"/usr/sbin/ip", []string{"addr", "add", st.hostIP + "/30", "dev", st.hostLink}},
+		{"/usr/sbin/ip", []string{"link", "set", "dev", st.hostLink, "mtu", strconv.Itoa(st.cfg.mtu)}},
 		{"/usr/sbin/ip", []string{"link", "set", st.hostLink, "up"}},
 		{"/usr/sbin/ip", []string{"-n", st.name, "addr", "add", st.guestIP + "/30", "dev", st.guestLink}},
 		{"/usr/sbin/ip", []string{"-n", st.name, "link", "set", "lo", "up"}},
+		{"/usr/sbin/ip", []string{"-n", st.name, "link", "set", "dev", st.guestLink, "mtu", strconv.Itoa(st.cfg.mtu)}},
 		{"/usr/sbin/ip", []string{"-n", st.name, "link", "set", st.guestLink, "up"}},
 		{"/usr/sbin/ip", []string{"-n", st.name, "route", "add", "default", "via", st.hostIP}},
 		{"/usr/sbin/ip", []string{"rule", "add", "iif", st.hostLink, "priority", strconv.Itoa(st.priority), "table", strconv.Itoa(st.table)}},
@@ -295,18 +301,51 @@ func (s *netnsState) writeResolv() error {
 }
 
 func (s *netnsState) startRelay() error {
-	ln, err := net.Listen("tcp", s.hostIP+":0")
-	if err != nil {
-		return err
+	if st, err := os.Stat(s.cfg.proxyBinary); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("per-session proxy binary is missing or not executable: %s", s.cfg.proxyBinary)
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
+	// A fixed port is safe because every session has a distinct netns. The
+	// recording proxy itself runs AFTER ip netns exec, so its upstream dial can
+	// never use the host NIC. No host-side recording proxy is consulted.
+	const port = 18788
+	proxyDir := filepath.Join(s.cfg.captureDir, s.name+"-proxy")
+	if out, err := exec.Command("sudo", "-n", "/usr/bin/install", "-d", "-o", "root", "-g", "root", "-m", "0700", proxyDir).CombinedOutput(); err != nil {
+		return fmt.Errorf("private proxy dir: %v: %s", err, strings.TrimSpace(string(out)))
+	}
 	logPath := filepath.Join(s.cfg.captureDir, s.name+"-relay.log")
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command("socat", fmt.Sprintf("TCP-LISTEN:%d,bind=%s,reuseaddr,fork", port, s.hostIP), "TCP:"+s.cfg.recordingProxy)
+	args := []string{"-n", "/usr/sbin/ip", "netns", "exec", s.name, "/usr/bin/bwrap",
+		"--clearenv", "--share-net", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup",
+		"--die-with-parent", "--new-session", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+	}
+	for _, b := range defaultSystemBinds {
+		if _, err := os.Stat(b); err == nil {
+			args = append(args, "--ro-bind", b, b)
+		}
+	}
+	for _, b := range defaultSystemFiles {
+		if b == "/etc/resolv.conf" && s.resolvFile != "" {
+			continue
+		}
+		if _, err := os.Stat(b); err == nil {
+			args = append(args, "--ro-bind", b, b)
+		}
+	}
+	if s.resolvFile != "" {
+		args = append(args, "--ro-bind", s.resolvFile, "/etc/resolv.conf")
+	}
+	args = append(args,
+		"--ro-bind", s.cfg.proxyBinary, s.cfg.proxyBinary,
+		"--bind", proxyDir, "/capture", "--chdir", "/capture",
+		"--setenv", "PATH", "/usr/bin:/bin:/sbin:/usr/sbin", "--setenv", "HOME", "/tmp",
+		"--", s.cfg.proxyBinary,
+		"-addr", fmt.Sprintf("%s:%d", s.guestIP, port), "-dir", "/capture",
+		"-scope", s.scopeArgument(), "-owner", s.cfg.owner,
+	)
+	cmd := exec.Command("sudo", args...)
 	cmd.Stdout, cmd.Stderr = f, f
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -315,17 +354,27 @@ func (s *netnsState) startRelay() error {
 	}
 	_ = f.Close()
 	s.relayCmd, s.relayPort = cmd, port
-	s.relayURL = fmt.Sprintf("http://%s:%d", s.hostIP, port)
-	deadline := time.Now().Add(5 * time.Second)
+	s.relayURL = fmt.Sprintf("http://%s:%d", s.guestIP, port)
+	s.caHostFile = filepath.Join(proxyDir, "_ca", "mitmproxy-ca-cert.pem")
+	s.caFile = "/etc/artex-session-ca.pem"
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", s.hostIP, port), 100*time.Millisecond)
-		if err == nil {
+		conn, dialErr := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", s.guestIP, port), 100*time.Millisecond)
+		if dialErr == nil {
 			_ = conn.Close()
 			return nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	return fmt.Errorf("relay did not become ready")
+	return fmt.Errorf("in-netns recording proxy/CA did not become ready")
+}
+
+func (s *netnsState) scopeArgument() string {
+	parts := make([]string, 0, len(s.cfg.scope))
+	for _, n := range s.cfg.scope {
+		parts = append(parts, n.String())
+	}
+	return strings.Join(parts, ",")
 }
 
 func (s *netnsState) installFirewall(ctx context.Context) error {
@@ -334,7 +383,7 @@ func (s *netnsState) installFirewall(ctx context.Context) error {
 		{"add", "table", "inet", table},
 		{"add", "chain", "inet", table, "input", "{ type filter hook input priority -10; policy accept; }"},
 		{"add", "chain", "inet", table, "forward", "{ type filter hook forward priority -10; policy accept; }"},
-		{"add", "rule", "inet", table, "input", "iifname", s.hostLink, "tcp", "dport", strconv.Itoa(s.relayPort), "accept"},
+		{"add", "rule", "inet", table, "input", "iifname", s.hostLink, "ct", "state", "established,related", "accept"},
 		{"add", "rule", "inet", table, "input", "iifname", s.hostLink, "counter", "drop"},
 		// These two drops are inserted first; subsequent scoped accepts are
 		// inserted at position 1 and therefore precede them. No Docker accept
