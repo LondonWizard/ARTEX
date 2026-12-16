@@ -2876,6 +2876,8 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.killWorkTool(), t.steerWorkTool(), t.continueIntent(),
 		// recall_bug_memory：规划新目标时查跨目标漏洞记忆，复用并串联已知利用原语。
 		t.recallBugMemory(),
+		// Axis-1 P1a: offline CVE -> reviewed check candidates (default OFF).
+		t.mapExploitKnowledge(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),
 		// list_companies：查看企业列表 + scope + 资产数（拿 company_id / 理解归属范围）。

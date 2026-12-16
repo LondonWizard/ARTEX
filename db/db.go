@@ -91,7 +91,7 @@ func (d *DB) initialize() error {
 	if version > 2 {
 		return fmt.Errorf("SQLite schema version %d is newer than this application", version)
 	}
-	if _, err = tx.Exec(schemaSQL + llmRecordsSchema + llmUsageSchema + pocSchema); err != nil {
+	if _, err = tx.Exec(schemaSQL + llmRecordsSchema + llmUsageSchema + pocSchema + exploitSchema); err != nil {
 		return fmt.Errorf("apply SQLite schema: %w", err)
 	}
 	if version < 2 {
