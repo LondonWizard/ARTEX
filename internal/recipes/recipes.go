@@ -16,10 +16,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bcyw/artex/config"
-	"github.com/bcyw/artex/internal/toolrun"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/bcyw/artex/config"
+	"github.com/bcyw/artex/internal/toolrun"
 	"gopkg.in/yaml.v3"
 )
 
@@ -39,6 +39,7 @@ type Recipe struct {
 	Version          int      `yaml:"version"`
 	Name             string   `yaml:"name"`
 	Command          string   `yaml:"command"`
+	SandboxProfile   string   `yaml:"sandbox_profile"`
 	Args             []string `yaml:"args"`
 	Enabled          bool     `yaml:"enabled"`
 	Agents           []string `yaml:"agents"`
@@ -101,6 +102,11 @@ func Load(dir string) ([]Recipe, []error) {
 func (r Recipe) Validate() error {
 	if r.Version != 1 || !namePattern.MatchString(r.Name) || r.Command == "" || strings.ContainsAny(r.Command, "\x00\r\n") || r.ShortDescription == "" || len([]rune(r.ShortDescription)) > 200 {
 		return fmt.Errorf("version, name, command and short_description required")
+	}
+	switch r.SandboxProfile {
+	case "", "default", "static", "net-scan", "native-http":
+	default:
+		return fmt.Errorf("unsupported sandbox_profile %q", r.SandboxProfile)
 	}
 	seen := map[string]bool{}
 	positions := map[int]bool{}
@@ -276,7 +282,7 @@ func (r Recipe) Tool() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		return toolrun.RunCommand(ctx, r.Command, args, tc, time.Duration(config.RuntimeOptions().NoOutputSeconds)*time.Second)
+		return toolrun.RunCommandWithProfile(ctx, r.Command, args, tc, time.Duration(config.RuntimeOptions().NoOutputSeconds)*time.Second, r.SandboxProfile)
 	}})
 	return &recipeTool{CoreTool: t, r: r}
 }

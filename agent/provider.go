@@ -10,6 +10,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -20,12 +21,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bcyw/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/bcyw/artex/internal/envsecret"
+	"github.com/bcyw/artex/llmrec"
 )
 
 // Config describes the LLM backend resolved from the environment.
@@ -144,8 +146,8 @@ func compactionConfig(windowTokens int) *compaction.Config {
 //	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials
 func FromEnv() (Config, bool) {
 	prov := os.Getenv("ARTEX_LLM_PROVIDER")
-	anthKey := os.Getenv("ANTHROPIC_API_KEY")
-	oaiKey := os.Getenv("OPENAI_API_KEY")
+	anthKey := envsecret.Get("ANTHROPIC_API_KEY")
+	oaiKey := envsecret.Get("OPENAI_API_KEY")
 
 	if prov == "" {
 		switch {
@@ -333,9 +335,19 @@ type quotaAwareTransport struct {
 	// carries; its value is the session id read from the request context. Empty
 	// disables it. See Config.SessionHeaderKey.
 	sessionHeaderKey string
+	// extraBody holds top-level JSON keys merged into every POST body (see
+	// extraBodyFromEnv). nil = no rewrite.
+	extraBody map[string]json.RawMessage
 }
 
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && req.Body != nil {
+		req = req.Clone(req.Context()) // RoundTripper must not mutate the caller's request
+		if len(t.extraBody) > 0 {
+			mergeExtraBody(req, t.extraBody)
+		}
+		sanitizeContentParts(req)
+	}
 	// Custom session-id header: name is user-configured, value is THIS run's
 	// session id (norma stashes it on the context via transcript.WithSessionID).
 	// Stable across a session's turns and distinct across sessions — exactly what
@@ -416,7 +428,66 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)}}, nil
+	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), extraBody: extraBodyFromEnv()}}, nil
+}
+
+// extraBodyFromEnv parses ARTEX_LLM_EXTRA_BODY (a JSON object) once per client.
+// Its top-level keys are merged into every JSON POST body the provider sends,
+// without overwriting keys the SDK already set. Used to pin a hosted router's
+// upstream, e.g. OpenRouter {"provider":{"order":["DeepInfra"],"allow_fallbacks":false}}.
+// Invalid JSON is logged and ignored (never silently half-applied).
+func extraBodyFromEnv() map[string]json.RawMessage {
+	raw := strings.TrimSpace(os.Getenv("ARTEX_LLM_EXTRA_BODY"))
+	if raw == "" {
+		return nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		log.Printf("[llm] ARTEX_LLM_EXTRA_BODY ignored: not a JSON object: %v", err)
+		return nil
+	}
+	return m
+}
+
+// mergeExtraBody rewrites a JSON request body to include extra top-level keys.
+// Non-JSON or non-object bodies are passed through untouched.
+func mergeExtraBody(req *http.Request, extra map[string]json.RawMessage) {
+	if len(extra) == 0 || req.Body == nil || req.Method != http.MethodPost {
+		return
+	}
+	body, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	restore := func(b []byte) {
+		req.Body = io.NopCloser(bytes.NewReader(b))
+		req.ContentLength = int64(len(b))
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
+	}
+	if err != nil {
+		restore(body)
+		return
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(body, &obj) != nil || obj == nil {
+		restore(body)
+		return
+	}
+	changed := false
+	for k, v := range extra {
+		if _, ok := obj[k]; !ok {
+			obj[k] = v
+			changed = true
+		}
+	}
+	if !changed {
+		restore(body)
+		return
+	}
+	nb, err := json.Marshal(obj)
+	if err != nil {
+		restore(body)
+		return
+	}
+	restore(nb)
 }
 
 // logTestConnection prints the raw HTTP status code(s) and response body of a
@@ -498,4 +569,83 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 		return lat, "", fmt.Errorf("模型无回复内容（请求已通，但未返回任何文本）")
 	}
 	return lat, reply, nil
+}
+
+// sanitizeContentParts repairs chat messages whose content array holds a
+// {"type":"text"} part without a non-empty string "text" (seen at scale: MCP/browser tool
+// results with non-text payloads). Strict providers reject the WHOLE request with
+// 400 "text content parts must carry a string text", and the worker's intent then
+// ends blocked -- 7 intents in the first 10 minutes of the scale run. The part
+// gets a placeholder instead. Bodies that are not chat JSON pass untouched.
+func sanitizeContentParts(req *http.Request) {
+	body, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	restore := func(b []byte) {
+		req.Body = io.NopCloser(bytes.NewReader(b))
+		req.ContentLength = int64(len(b))
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
+	}
+	if err != nil || !bytes.Contains(body, []byte(`"messages"`)) {
+		restore(body)
+		return
+	}
+	var obj map[string]any
+	if json.Unmarshal(body, &obj) != nil {
+		restore(body)
+		return
+	}
+	msgs, _ := obj["messages"].([]any)
+	fixed := 0
+	for _, m := range msgs {
+		mm, _ := m.(map[string]any)
+		if mm == nil {
+			continue
+		}
+		// A tool/user message with NO content key, null content or an empty string
+		// (a silent command's output, serialised with omit-empty) is expanded by the
+		// router into a text part with no text -> 400 upstream. Confirmed from a
+		// captured failing request: 42 tool messages, 41 with content.
+		if role, _ := mm["role"].(string); role == "tool" || role == "user" {
+			if c, present := mm["content"]; !present || c == nil {
+				mm["content"] = "(empty output)"
+				fixed++
+				continue
+			}
+		}
+		if str, isStr := mm["content"].(string); isStr {
+			if role, _ := mm["role"].(string); (role == "tool" || role == "user") && strings.TrimSpace(str) == "" {
+				mm["content"] = "(empty output)"
+				fixed++
+			}
+			continue
+		}
+		parts, ok := mm["content"].([]any)
+		if !ok {
+			continue
+		}
+		for _, p := range parts {
+			pm, _ := p.(map[string]any)
+			if pm == nil || pm["type"] != "text" {
+				continue
+			}
+			// missing, null, non-string, or EMPTY: the last is what an empty tool
+			// output (e.g. a silent shell command) becomes, and strict providers reject
+			// it as "undefined" (root cause confirmed from a failing session transcript).
+			if txt, isStr := pm["text"].(string); !isStr || strings.TrimSpace(txt) == "" {
+				pm["text"] = "(empty output)"
+				fixed++
+			}
+		}
+	}
+	if fixed == 0 {
+		restore(body)
+		return
+	}
+	nb, err := json.Marshal(obj)
+	if err != nil {
+		restore(body)
+		return
+	}
+	log.Printf("[llm] repaired %d text content part(s) without text before sending", fixed)
+	restore(nb)
 }

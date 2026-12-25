@@ -386,6 +386,9 @@ type RecordedFinding struct {
 	FindingID int64           `json:"finding_id,string"`
 	NodeID    int64           `json:"finding_node_id,string"`
 	Traffic   *FindingTraffic `json:"traffic"`
+	// DuplicateOf is set when the fingerprint (route template + class) matches an
+	// earlier finding of the same task; this row was marked status=duplicate (U8).
+	DuplicateOf int64 `json:"duplicate_of,omitempty,string"`
 }
 
 // ctx 由调用方传入本次事务所用的上下文（而非在内部取 context.Background）：
@@ -476,6 +479,13 @@ ON CONFLICT(finding_id) DO UPDATE SET description=excluded.description, impact=e
 func (s *ExplorationStore) RecordFinding(ctx context.Context, in RecordFindingInput) (out *RecordedFinding, err error) {
 	in.ExplorationID = s.expID
 	err = s.db.WithEvidenceTx(ctx, func(tx *sql.Tx) error { var e error; out, e = RecordFindingTx(ctx, tx, in, nil); return e })
+	// Bug memory (artex-rebuild-01): fold the confirmed finding into the durable,
+	// cross-target primitive store so the planner can recall and chain it later.
+	// Best-effort and outside the evidence tx — a bug-memory error must never fail
+	// the finding write.
+	if err == nil && out != nil && out.FindingID > 0 {
+		out.DuplicateOf = s.db.AfterFindingRecorded(in, nil, out.FindingID)
+	}
 	return
 }
 

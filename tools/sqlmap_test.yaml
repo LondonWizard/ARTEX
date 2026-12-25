@@ -1,0 +1,19 @@
+version: 1
+name: sqlmap_test
+enabled: true
+command: sqlmap
+args: ["--batch", "--smart", "--level", "2", "--risk", "1", "--timeout", "20", "--retries", "1", "--flush-session"]
+short_description: "Test one URL/parameter for SQL injection (batch, level 2)."
+description: "Deterministic SQLi probe. Point it at a single parameter (?id=1) \u2014 not a whole site. Level 2 covers cookies and common headers. If it says injectable, re-prove the injection by hand with a boolean or time control before reporting: sqlmap false-positives on unstable endpoints."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: url
+    type: string
+    flag: -u
+    required: true
+    description: "Target URL including the parameter to test"
+  - name: data
+    type: string
+    flag: --data
+    required: false
+    description: "POST body, e.g. \"id=1&name=x\""

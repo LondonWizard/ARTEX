@@ -1,0 +1,9 @@
+# Fast iteration: put a freshly built ARTEX binary (and skills/tools) onto an existing tooled image
+# instead of re-running install-toolkit.sh.  docker build -f Dockerfile.rebin --build-arg FRESH=artex:overhaul-<sha> --build-arg TOOLED=artex:overhaul-<old>-tooled -t artex:overhaul-<sha>-tooled .
+ARG FRESH=artex:local
+ARG TOOLED=artex:tooled
+FROM ${FRESH} AS fresh
+FROM ${TOOLED}
+COPY --from=fresh /app/artex /app/artex
+COPY --from=fresh /app/skills /app/skills
+COPY --from=fresh /app/tools /app/tools

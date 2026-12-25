@@ -490,6 +490,13 @@ FROM findings WHERE id=$1 `, id).
 		// 产生推送噪音。
 		return from, true, false, false, nil
 	}
+	if status == FindingConfirmed {
+		// U3 reproducibility gate: nothing becomes "confirmed" (= reportable)
+		// without a passing fresh-identity replay of its current PoC bundle.
+		if err := checkReproGateTx(ctx, tx, id); err != nil {
+			return from, true, false, false, err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2 WHERE id=$1`, id, status); err != nil {
 		return from, true, false, false, err
 	}

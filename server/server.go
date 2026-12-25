@@ -171,6 +171,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		b := s.agentsForTask(t)
 		return b.pl, b.wk
 	})
+	s.engine.ReclaimOrphanIntents() // U11: intents left running by a dead process go back to the frontier
 	// Global readiness (Ready()/llm_configured): a global active LLM provider is
 	// installed. Task-level runnability is separate (ReadyFor → the resolver above).
 	s.engine.SetReadiness(func() bool {
@@ -235,6 +236,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		s.startBackground(func() { s.evidenceStore().RunGC(s.ctx) })
 		s.seedPythonInterpreter()                                // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
 		s.startBackground(func() { newScheduler(s).Run(s.ctx) }) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
+		s.startBackground(func() { newRechecker(s).Run(s.ctx) }) // R4-lite: delayed re-replay of confirmed findings
+		s.startBackground(func() { s.runBudgetWarden(s.ctx) }) // U17: spend cap + diminishing returns
 		// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
 		// 与触发器的业务节奏不同，且两者失败互不牵连——推送卡住不该影响 agent 触发。
 		s.startBackground(func() { newNotifier(s).Run(s.ctx) })
@@ -2274,6 +2277,10 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		// 避免出现状态已改而推送事件丢失的窗口。事件登记失败不影响状态更新，
 		// 所以只记日志、不向调用方报错。
 		from, found, notified, err := s.m.pg.SetFindingStatusWithNotify(r.Context(), id, *body.Status)
+		if errors.Is(err, db.ErrNotReproduced) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return

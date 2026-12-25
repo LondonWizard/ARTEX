@@ -212,6 +212,11 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 		out, err = db.RecordFindingTx(ctx, tx, in, prepared)
 		return err
 	})
+	// U8/U9: bug-memory primitive + fingerprint dedupe, outside the evidence tx
+	// and best-effort (they must never fail a finding write).
+	if err == nil && out != nil && out.FindingID > 0 {
+		out.DuplicateOf = s.DB.AfterFindingRecorded(in, prepared, out.FindingID)
+	}
 	return
 }
 

@@ -1,0 +1,19 @@
+version: 1
+name: httpx_probe
+enabled: true
+command: httpx
+args: ["-silent", "-no-color", "-title", "-status-code", "-tech-detect", "-web-server", "-follow-redirects", "-json"]
+short_description: "Probe a URL and return status, title, server and detected technologies as JSON."
+description: "One-shot HTTP probe used for version fingerprinting: status code, page title, web server and the technology list (Next.js, React, Rails, Supabase, Cloudflare...). Run it on every new host before planning, then feed the technologies into exploit-intel."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: target
+    type: string
+    position: 0
+    required: true
+    description: "URL or host"
+  - name: path
+    type: string
+    flag: -path
+    required: false
+    description: "Path to fetch on that host, e.g. /api/v1/users"

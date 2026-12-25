@@ -59,7 +59,7 @@ func Open(path string) (*DB, error) {
 	if strings.Contains(path, "?") {
 		sep = "&"
 	}
-	dsn := path + sep + "_pragma=busy_timeout(30000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_txlock=immediate"
+	dsn := path + sep + "_pragma=busy_timeout(30000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-262144)&_pragma=journal_size_limit(67108864)&_pragma=temp_store(MEMORY)&_txlock=immediate"
 	sqlDB, err := sql.Open("artex-sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -91,7 +91,7 @@ func (d *DB) initialize() error {
 	if version > 2 {
 		return fmt.Errorf("SQLite schema version %d is newer than this application", version)
 	}
-	if _, err = tx.Exec(schemaSQL + llmRecordsSchema + llmUsageSchema); err != nil {
+	if _, err = tx.Exec(schemaSQL + llmRecordsSchema + llmUsageSchema + pocSchema + exploitSchema); err != nil {
 		return fmt.Errorf("apply SQLite schema: %w", err)
 	}
 	if version < 2 {
@@ -195,9 +195,12 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 	// visibility) on restart.
 	if _, err := d.Exec(`
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
-VALUES ('browser', 'stdio', 'npx', $1, '{}', false)
+VALUES ('browser', 'stdio', 'playwright-mcp', $1, '{}', true)
 ON CONFLICT (name) DO NOTHING`,
-		`["@playwright/mcp","--headless"]`); err != nil {
+		// U23: ON by default and launched from the preinstalled binary (npx would try
+		// the registry, which the scope gate rightly refuses). The capture toggle
+		// still injects --proxy-server + the MITM CA at runtime.
+		`["--headless","--isolated"]`); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)
 	}
 	// NOTE: the placeholder ScopeSentry data-source MCP (empty URL + empty X-API-Key,
@@ -207,6 +210,9 @@ ON CONFLICT (name) DO NOTHING`,
 	}
 	if err := d.seedDefaultInterceptRules(); err != nil {
 		return fmt.Errorf("seed intercept rules: %w", err)
+	}
+	if err := d.applyInterceptOverhaul(); err != nil {
+		return err
 	}
 	if err := d.seedDefaultInterceptRulesV2(); err != nil {
 		return fmt.Errorf("seed intercept rules v2: %w", err)
@@ -226,6 +232,14 @@ ON CONFLICT (name) DO NOTHING`,
 // that MCP is enabled/configured.
 var builtinSkillVisibility = map[string][]string{
 	"api-recon": {"auto", "pentest", "worker"},
+	// overhaul: the reproducibility contract and the method are bound by default,
+	// not left as optional reading (audit item 12: pentest-method 32 uses / 303 tasks).
+	"poc-bundle":     {"pentest", "worker", "planner", "mainagent"},
+	"pentest-method": {"pentest", "worker", "planner"},
+	"toolbelt":       {"pentest", "worker"},
+	"logic-and-race": {"pentest", "worker", "planner"},
+	// leg 3: unlinked-route discovery (the tier-3 gap was discovery, not exploitation).
+	"route-inference": {"pentest", "worker", "planner"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
@@ -276,7 +290,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[内置] 删除系统关键目录",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `\brm\b[^"'\n]{0,60}["'\s](/|/etc|/bin|/usr|/boot|/var|/lib|/sys|/proc|/dev|/sbin|/root)`,
+			pattern:  systemPathRule,
 			action:   "deny",
 			message:  "禁止删除系统关键路径",
 			priority: 100,

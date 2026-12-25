@@ -1,0 +1,14 @@
+version: 1
+name: searchsploit_query
+enabled: true
+command: searchsploit
+args: ["--id", "--color", "never"]
+short_description: "Search the local Exploit-DB for a technology, version, CVE or vendor."
+description: "Offline Exploit-DB search (exploit-database). Returns EDB IDs, titles and paths. Use it right after a version fingerprint: search the product, then read the exploit text with \"searchsploit -x <id>\" via Bash before believing the title applies."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: query
+    type: string
+    position: 0
+    required: true
+    description: "Search term, e.g. \"next.js\" or \"cve:2025-55182\""

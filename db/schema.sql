@@ -1063,3 +1063,178 @@ CREATE TRIGGER IF NOT EXISTS trg_conversation_retest_delete BEFORE DELETE ON con
  UPDATE finding_retests SET status='stopped',error='复测会话已删除',finished_at=(strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
  WHERE conversation_id=OLD.id AND status IN ('pending','running');
 END;
+
+-- =====================================================================
+-- Bug memory (artex-rebuild-01): durable, CROSS-target store of prior
+-- findings reduced to reusable EXPLOIT PRIMITIVES, plus a primitive->primitive
+-- "chains_into" graph and the recorded multi-step chains. The planner consults
+-- these when planning intents on a new target so old bugs feed new, higher-impact
+-- exploit chains instead of each target being explored from scratch. New tables
+-- (this repo has no column-migration framework); created at every startup.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS bug_memory_primitives (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind             TEXT NOT NULL,                 -- normalized primitive kind (see bug_memory_edges)
+    fingerprint      TEXT NOT NULL UNIQUE,          -- stable id: kind + normalized signal (tech/provider/endpoint-template)
+    title            TEXT NOT NULL DEFAULT '',
+    detail JSON CHECK (json_valid(detail)) NOT NULL DEFAULT '{}',  -- what it grants / how to wield / what it chains into
+    vulnclass        TEXT NOT NULL DEFAULT '',
+    severity         TEXT NOT NULL DEFAULT '',
+    tech             TEXT NOT NULL DEFAULT '',       -- associated technology/provider (supabase, jwt, s3, nginx, firebase...)
+    company_id       INTEGER REFERENCES companies(id) ON DELETE SET NULL,
+    asset_id         INTEGER REFERENCES assets(id) ON DELETE SET NULL,
+    source_finding_id INTEGER REFERENCES findings(id) ON DELETE SET NULL,
+    source_task_id   INTEGER,
+    times_seen       INTEGER NOT NULL DEFAULT 1,
+    status           TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','retired')),
+    first_seen       DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00'),
+    last_seen        DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
+);
+CREATE INDEX IF NOT EXISTS idx_bmp_kind ON bug_memory_primitives(kind, status, times_seen DESC);
+CREATE INDEX IF NOT EXISTS idx_bmp_tech ON bug_memory_primitives(tech) WHERE tech <> '';
+CREATE INDEX IF NOT EXISTS idx_bmp_company ON bug_memory_primitives(company_id) WHERE company_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS bug_memory_edges (
+    from_kind TEXT NOT NULL,
+    to_kind   TEXT NOT NULL,
+    rationale TEXT NOT NULL DEFAULT '',
+    weight    INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (from_kind, to_kind)
+);
+
+CREATE TABLE IF NOT EXISTS bug_memory_chains (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    name               TEXT NOT NULL DEFAULT '',
+    steps JSON CHECK (json_valid(steps)) NOT NULL DEFAULT '[]',               -- ordered [{kind, primitive_id?, note}]
+    source_finding_ids JSON CHECK (json_valid(source_finding_ids)) NOT NULL DEFAULT '[]',
+    result_finding_id  INTEGER REFERENCES findings(id) ON DELETE SET NULL,     -- the new higher-impact finding this chain produced
+    task_id            INTEGER,
+    company_id         INTEGER REFERENCES companies(id) ON DELETE SET NULL,
+    created_at         DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
+);
+CREATE INDEX IF NOT EXISTS idx_bmc_task ON bug_memory_chains(task_id, created_at DESC);
+
+-- Seed the known exploit-chaining playbook (idempotent). These edges are what let
+-- the planner reason "I have primitive X, what higher-impact bug does X unlock?".
+INSERT OR IGNORE INTO bug_memory_edges(from_kind,to_kind,rationale,weight) VALUES
+  ('leaked_key','enumerate','a leaked API/service key lets you enumerate objects/records the key can read',3),
+  ('leaked_key','data_exfil','a leaked key often reads data it should not (bulk PII/secrets)',3),
+  ('leaked_key','privilege_escalation','a service/admin key can perform privileged actions',2),
+  ('secret','leaked_key','a leaked secret frequently IS or yields a usable credential/key',3),
+  ('idor','enumerate','an IDOR exposes one object; iterate the id to enumerate all',3),
+  ('idor','data_exfil','enumerable IDOR over sensitive objects yields bulk exfiltration',3),
+  ('idor','account_takeover','IDOR on account/profile write enables takeover',2),
+  ('open_redirect','token_theft','an open redirect can leak OAuth/reset tokens to an attacker-controlled host',3),
+  ('token_theft','account_takeover','a stolen session/OAuth/reset token takes over the account',3),
+  ('auth_gap','privilege_escalation','a missing authorization check lets a low-priv user act as high-priv',3),
+  ('auth_gap','data_exfil','a missing authZ check exposes other tenants data',2),
+  ('ssrf','cloud_metadata','SSRF to 169.254.169.254 reads cloud instance metadata',3),
+  ('cloud_metadata','leaked_key','instance metadata yields temporary cloud credentials',3),
+  ('credential','lateral_movement','valid credentials enable movement to adjacent systems',2),
+  ('leaked_key','lateral_movement','a cloud key enables lateral movement across the account',2),
+  ('subdomain_takeover','token_theft','a taken-over subdomain receives cookies/tokens scoped to the parent',2),
+  ('sqli','data_exfil','SQL injection reads arbitrary database rows',3),
+  ('sqli','auth_gap','SQLi in auth can bypass login',2),
+  ('ssti','rce','server-side template injection commonly escalates to code execution',3),
+  ('enumerate','data_exfil','enumerated object ids drive bulk data extraction',2);
+
+-- ======================================================================
+-- ARTEX-NG oracle verification spine (design §3) + memory corroboration
+-- gating (design §2.7). Added by artex-rnd-improve-01. Migration-free:
+-- new tables only, auto-created with IF NOT EXISTS.
+-- ======================================================================
+
+-- Ed25519 key that signs the tamper-evident oracle receipt chain. One row.
+-- Kept in the (vault-encrypted on deployed boxes) data store; production should
+-- ideally custody it agent-unreachable. The PUBLIC key travels in every receipt.
+CREATE TABLE IF NOT EXISTS oracle_signing_key (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    seed       BLOB NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
+);
+
+-- Two-part, hash-chained, Ed25519-signed verification receipts. The one thing
+-- allowed to say "confirmed"; no LLM in this path. A CONFIRMED verdict always
+-- carries negative_control_passed=1.
+CREATE TABLE IF NOT EXISTS oracle_receipts (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    attempt_id              TEXT NOT NULL,
+    finding_id              INTEGER REFERENCES findings(id) ON DELETE SET NULL,
+    primitive_fingerprint   TEXT NOT NULL DEFAULT '',
+    vuln_class              TEXT NOT NULL DEFAULT '',
+    verdict                 TEXT NOT NULL CHECK (verdict IN ('CONFIRMED','NOT_REPRODUCED','INCONCLUSIVE','SKIPPED')),
+    marker                  TEXT NOT NULL DEFAULT '',
+    negative_control_passed INTEGER NOT NULL DEFAULT 0,
+    pre_json  JSON CHECK (json_valid(pre_json))  NOT NULL DEFAULT '{}',
+    post_json JSON CHECK (json_valid(post_json)) NOT NULL DEFAULT '{}',
+    prev_hash               TEXT NOT NULL DEFAULT '',
+    hash                    TEXT NOT NULL UNIQUE,
+    signature               TEXT NOT NULL DEFAULT '',
+    pubkey                  TEXT NOT NULL DEFAULT '',
+    reasons_json JSON CHECK (json_valid(reasons_json)) NOT NULL DEFAULT '[]',
+    created_at DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
+);
+CREATE INDEX IF NOT EXISTS idx_oracle_receipts_fp ON oracle_receipts(primitive_fingerprint) WHERE primitive_fingerprint <> '';
+CREATE INDEX IF NOT EXISTS idx_oracle_receipts_finding ON oracle_receipts(finding_id);
+
+-- Corroboration grade for a bug-memory primitive (design §2.7). Tool/LLM output
+-- can only write 'likely'; elevation to 'confirmed' REQUIRES an oracle receipt
+-- (receipt_id). A chain's REQUIRES is satisfied only by 'confirmed'. This freezes
+-- a poisoned/injected primitive out of the dependency-satisfying reasoning loop.
+CREATE TABLE IF NOT EXISTS bug_memory_confirmations (
+    primitive_fingerprint TEXT PRIMARY KEY,
+    grade      TEXT NOT NULL CHECK (grade IN ('likely','confirmed')),
+    receipt_id INTEGER REFERENCES oracle_receipts(id) ON DELETE SET NULL,
+    origin     TEXT NOT NULL DEFAULT '',   -- write-time origin binding: tool_output | oracle | finding
+    updated_at DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
+);
+
+-- Phase-1 (design) confirmed-requires-receipt ENFORCEMENT, defense-in-depth.
+-- The 'confirmed' grade is the ONLY grade that satisfies a chain's REQUIRES and
+-- the one thing allowed to drive the auto-exploitation loop; the app layer
+-- (RecordOracleVerdict) only ever elevates with a receipt, but a bug, a direct
+-- write, or a poisoned path must not be able to forge one. These triggers make a
+-- 'confirmed' row WITHOUT a backing receipt fail AT THE DB. The required receipt
+-- is deliberately not just a non-null id: it must be an oracle_receipts row whose
+-- verdict='CONFIRMED' AND negative_control_passed=1 -- i.e. exactly what the
+-- Phase-4 verifier produces. This couples the guard to the verifier's own success
+-- contract rather than pre-empting it with a weaker check.
+CREATE TRIGGER IF NOT EXISTS trg_bmc_confirmed_requires_receipt_ins
+BEFORE INSERT ON bug_memory_confirmations
+FOR EACH ROW WHEN NEW.grade = 'confirmed'
+BEGIN
+    SELECT CASE WHEN NEW.receipt_id IS NULL
+        OR NOT EXISTS (SELECT 1 FROM oracle_receipts r
+                       WHERE r.id = NEW.receipt_id
+                         AND r.verdict = 'CONFIRMED'
+                         AND r.negative_control_passed = 1)
+        THEN RAISE(ABORT, 'confirmed grade requires a CONFIRMED oracle receipt with a passing negative control')
+    END;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_bmc_confirmed_requires_receipt_upd
+BEFORE UPDATE ON bug_memory_confirmations
+FOR EACH ROW WHEN NEW.grade = 'confirmed'
+BEGIN
+    SELECT CASE WHEN NEW.receipt_id IS NULL
+        OR NOT EXISTS (SELECT 1 FROM oracle_receipts r
+                       WHERE r.id = NEW.receipt_id
+                         AND r.verdict = 'CONFIRMED'
+                         AND r.negative_control_passed = 1)
+        THEN RAISE(ABORT, 'confirmed grade requires a CONFIRMED oracle receipt with a passing negative control')
+    END;
+END;
+
+-- R12 crash/failure dead-letter queue. One row per intent that ever ended abnormally (worker error,
+-- watchdog stall, or a process restart while it was running). `failures` counts CONSECUTIVE abnormal
+-- ends and is cleared by a normal end (done/exhausted) or an explicit single rerun. At
+-- IntentDeadLetterAfter consecutive abnormal ends the intent is parked as blocked with a
+-- 'dead-letter:' reason: no automatic reclaim and no batch rerun ever picks it up again, and its
+-- transcript/graph writes are retained. Only an explicit single rerun (a named decision) revives it.
+CREATE TABLE IF NOT EXISTS intent_attempts (
+    node_id          INTEGER PRIMARY KEY REFERENCES exploration_nodes(id) ON DELETE CASCADE,
+    failures         INT  NOT NULL DEFAULT 0,
+    total_failures   INT  NOT NULL DEFAULT 0,
+    last_error       TEXT NOT NULL DEFAULT '',
+    dead_lettered_at DATETIME,
+    updated_at       DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
+);

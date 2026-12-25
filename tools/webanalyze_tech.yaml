@@ -1,0 +1,14 @@
+version: 1
+name: webanalyze_tech
+enabled: true
+command: webanalyze
+args: ["-silent", "-json", "-apps", "/opt/tools/technologies.json"]
+short_description: "Fingerprint the technologies and versions behind a host (Wappalyzer data)."
+description: "Technology fingerprint with version numbers where detectable. This is the primary input to the framework/CVE map: it turns \"looks like Next.js\" into a version range you can test."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: host
+    type: string
+    flag: -host
+    required: true
+    description: "URL or host"

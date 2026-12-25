@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -47,6 +48,12 @@ type Planner struct {
 	// dispatch it step-by-step over rounds instead of front-loading it in parallel.
 	todoMu sync.Mutex
 	todos  map[int64]*actool.TodoStore
+	// capacityFn returns the task's pool size (overhaul: idle-capacity hint).
+	capacityFn func() int
+	// trafficDB returns the recording-proxy traffic DB (read-only) for the leg-6
+	// route-exploitation triage, or nil when traffic capture is off. Resolved per
+	// round so the toggle takes effect without rebuilding the agent.
+	trafficDB func() *sql.DB
 }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
@@ -54,6 +61,33 @@ func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, 
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
+
+// SetWorkerCapacity tells the planner how many pool workers its task has, so each
+// round can see idle capacity (overhaul: a single planner feeding N workers was
+// the throughput ceiling -- 4 of 6 workers idle in the first range run).
+func (p *Planner) SetWorkerCapacity(fn func() int) { p.capacityFn = fn }
+
+// capacityLine renders "workers N, running R, open O -> up to K new intents".
+func (p *Planner) capacityLine(ts *db.ExplorationStore) string {
+	if p.capacityFn == nil || ts == nil {
+		return ""
+	}
+	n := p.capacityFn()
+	if n <= 0 {
+		return ""
+	}
+	var open, running int
+	_ = ts.DB().QueryRow(`SELECT COALESCE(SUM(state='open'),0), COALESCE(SUM(state='running'),0) FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent'`, ts.ID()).Scan(&open, &running)
+	free := n - running - open
+	if free <= 0 {
+		return fmt.Sprintf("\n\n【容量 / capacity】workers %d, running %d, open %d: the frontier already covers every worker; add intents only for clearly better directions.", n, running, open)
+	}
+	k := free + 2
+	if k > 12 {
+		k = 12
+	}
+	return fmt.Sprintf("\n\n【容量 / capacity】workers %d, running %d, open %d -> %d worker(s) are IDLE. If the goal is not met and evidence-backed, materially different directions exist, submit up to %d new intents this round so idle capacity is used (still no duplicates, still respect route budgets and constraints).", n, running, open, free, k)
+}
 
 // SetCompactor wires the cold-node compactor (cold-digest §7). Called each
 // planner wake-up to advance the round counter, maintain cold stamps, and
@@ -93,6 +127,11 @@ func (p *Planner) compactionWindow() int {
 // it trusts to verify HTTPS through it (empty addr = direct).
 func (p *Planner) SetProxy(addr, caCert string) { p.proxyAddr, p.proxyCACert = addr, caCert }
 
+// SetTrafficDB wires a resolver for the recording-proxy traffic DB (read-only),
+// used by the leg-6 route-exploitation triage (ARTEX_ROUTE_TRIAGE). nil resolver
+// or a nil return disables the triage (adds nothing to the prompt).
+func (p *Planner) SetTrafficDB(fn func() *sql.DB) { p.trafficDB = fn }
+
 // SetWebSearch selects the web_search backend for the planner (off by default).
 func (p *Planner) SetWebSearch(o WebSearchOpts) { p.webSearch = o }
 
@@ -109,6 +148,9 @@ func (p *Planner) wantConstraints() bool { return p.injectConstraints == nil || 
 func (p *Planner) todoFor(expID int64) *actool.TodoStore {
 	p.todoMu.Lock()
 	defer p.todoMu.Unlock()
+	if p.todos == nil { // zero-value Planner (tests, partial construction): init lazily
+		p.todos = map[int64]*actool.TodoStore{}
+	}
 	s := p.todos[expID]
 	if s == nil {
 		s = actool.NewTodoStore()
@@ -297,6 +339,31 @@ func renderGraphOverview(data map[string]any) string {
 	return "\n\n【本轮态势（graph_overview 预取，等同你调用该工具的返回；需要细节再按需调 node_detail/list_facts 等）】：\n" + string(b)
 }
 
+// renderBugMemory injects ARTEX's durable cross-target bug memory into the
+// planning round: the most-recurring reusable exploit primitives distilled from
+// PRIOR findings and the higher-impact bugs each is known to chain into. This is
+// what makes the planner "think about old bugs when building new exploit chains"
+// — it is reminded of them every round without having to call recall_bug_memory,
+// and should turn a relevant primitive into a chained multi-step intent. Empty on
+// a fresh deploy (no prior findings yet), so it adds no noise.
+func renderBugMemory(ts *db.ExplorationStore) string {
+	if ts == nil {
+		return ""
+	}
+	rec, err := ts.RecallBugMemory("", "", 8)
+	if err != nil || len(rec.Primitives) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return ""
+	}
+	return "\n\n【漏洞记忆（跨目标，来自过往发现）：下列可复用利用原语曾在其他目标/本任务反复出现(times_seen)，" +
+		"chains/chains_into 给出它们已知能串成的更高危漏洞。planner 应判断本目标是否存在同类原语，" +
+		"若有就据此把已知原语【串成新的多步利用意图】(如 leaked_key→枚举→提权、open_redirect→窃取令牌→接管账户)，" +
+		"并在 add_intent 的 parent_ids/route 中体现血缘；需要按 kind/tech 深查用 recall_bug_memory 工具。【corroboration：原语的 confirmation=confirmed 才算已验证前提，可直接作为链条 REQUIRES 的满足；likely/unknown 仅为候选，必须经确定性 oracle 验证(含强制反向对照)产出 receipt 后才升级为 confirmed，LLM 自述不作数】】：\n" + string(b)
+}
+
 // plannerDefaultTmpl is the built-in EDITABLE body (段 [A]) of the planner prompt,
 // seeded into agent_prompts. Goal is a {{.Goal}} template var; the 中间产物输出规约
 // tail is code-owned (artifactSpec) and appended by plannerSystem after rendering.
@@ -349,7 +416,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    - **按需上下文**：routes 仅提供有界摘要（入口、已测变体、失败原因、剩余假设和 latest_node_id），不含全部历史 payload 或原始 OOB 事件。需要完整证据时用 node_detail、list_facts 分页、worker trace 和可用的 OOB 查询定位。
    - **研究路线**：通用 0day 不以 CVE 为前提；源码辅助追输入到危险调用与校验边界，黑盒依据真实响应建立可证伪假设。已知组件路线先核实版本、配置与可达入口；web search 和知识库只用于研究，不自动下载或执行不受信任 PoC。搜索关闭仍可沿通用机制推进。只派有依据的非破坏性编码、协议、参数位置、语法和利用链变体；危险写入、数据修改、持久化与拒绝服务须审批或用保守替代证明。OOB 可用时让 worker 生成专用地址、发请求后轮询，回调只是中间证据，不自动等于 RCE、完整 SSRF、可收 finding 或特定严重度。
 
-6. **提交**：用【一次】add_intent 批量提交筛出的新方向（intents 数组，最多 4 个最高价值的，不要逐条多次调）：
+6. **提交**：用【一次】add_intent 批量提交筛出的新方向（intents 数组，最多 12 个最高价值的，不要逐条多次调）：
    - **vuln_type**：本方向的目标漏洞类型，取 SRC 类型目录（§十三）里 collect: yes 的规范名或别名（目录内 collect: no 与目录外自造类型会被拒建）；纯侦察/信息收集方向省略 = 不带类型。
    - **proof**：本类型的最小证明物（可选，缺省取目录里该类型的 proof）——写清本方向拿到什么才算数，worker 按它证明。目录中的 signals/stop 是定位与止损依据；worker 会收到本类标准卡，拿不到证明物时记 fact，不改报类型。
    - **summary**：一句话自然语言描述该方向（测试目标完整地址 + 做什么 + 为什么）；类型由 vuln_type 结构化声明，不要只在 summary 里写类型来替代它——去重同时比对 summary 与 vuln_type。
@@ -382,6 +449,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	p.compactor.OnPlannerRound(ctx, ts)
 	tsx := NewToolSet(ts, "planner")
 	tsx.SetFindingRecorder(p.findingRecorder)
+	tsx.SetReplay(p.proxyAddr, p.proxyCACert)
 	// Record the route snapshot once per planning round, before the model acts,
 	// so the next round can reason about information gain rather than elapsed
 	// retries. Identical route information increments the streak.
@@ -406,7 +474,19 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
-	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
+	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData()) + renderBugMemory(ts)
+	// leg-6: per-principal/method/param route-exploitation triage (ARTEX_ROUTE_TRIAGE).
+	// Mined read-only from captured traffic; empty unless a route carries a signal.
+	if routeTriageEnabled() && p.trafficDB != nil {
+		situational += renderRouteTriage(p.trafficDB())
+	}
+	// leg-8: multi-principal / multi-step business-logic CHAIN triage (ARTEX_CHAIN_TRIAGE,
+	// default OFF). Mined read-only from the same captured traffic; groups routes into
+	// resource families and surfaces cross-step/cross-principal chain hypotheses (tier-5).
+	// Empty unless a family carries a chain signal.
+	if chainTriageEnabled() && p.trafficDB != nil {
+		situational += renderChainTriage(p.trafficDB())
+	}
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
 	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入(随 situational),让它只做最后
 	// 目标判定、不产新意图。
@@ -484,7 +564,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			lead = "本轮是**定时巡检（心跳到点）**，当前没有 open 或 running 意图。先核对目标与已有证据；仅在有前置可达、未停止且预算内的新方向时派发，否则允许 0 意图并记录具体阻塞或停止原因："
 		}
 	}
-	input := lead + situational + "\n\n据态势判定目标：只有已有证据真正满足目标时才用 prove_goal。无在跑意图不代表必须补派；依据实际证据、前置条件、路线停止与预算决定派发或等待。受阻、有效停止或预算耗尽时可产出 0 意图，说明未完成目标与所缺条件，不伪称达成。" +
+	input := lead + situational + p.capacityLine(ts) + "\n\n据态势判定目标：只有已有证据真正满足目标时才用 prove_goal。无在跑意图不代表必须补派；依据实际证据、前置条件、路线停止与预算决定派发或等待。受阻、有效停止或预算耗尽时可产出 0 意图，说明未完成目标与所缺条件，不伪称达成。" +
 		renderPlannerTodos(opts.Todos.List())
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。

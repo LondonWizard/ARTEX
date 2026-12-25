@@ -1,0 +1,6 @@
+ARG BASE=artex:local
+FROM ${BASE}
+USER root
+ENV PATH=/opt/tools:/usr/local/bin:$PATH
+COPY install-toolkit.sh /tmp/install-toolkit.sh
+RUN bash /tmp/install-toolkit.sh

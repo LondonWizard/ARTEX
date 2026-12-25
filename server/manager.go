@@ -14,13 +14,16 @@ import (
 	"sync"
 	"time"
 
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/bcyw/artex/agent"
+	"github.com/bcyw/artex/coord"
 	pgdb "github.com/bcyw/artex/db"
 	"github.com/bcyw/artex/enrich"
 	"github.com/bcyw/artex/guard"
 	"github.com/bcyw/artex/intercept"
+	"github.com/bcyw/artex/sandbox"
+	"github.com/bcyw/artex/scopegate"
 	"github.com/bcyw/artex/traffic"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // Task is one engagement: a description + goal + its own exploration store,
@@ -245,6 +248,16 @@ type Manager struct {
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
+	// scopeGate is the process-wide authorization gate for attack/recon egress.
+	// Default-deny: nothing is attacked until an operator sets an allow-scope and
+	// enables attack. Attached to the recording proxy; see setupScopeGate.
+	scopeGate *scopegate.Gate
+
+	// coord is the shared Postgres COORDINATION LEDGER (design Phase 1), opened only
+	// when ARTEX_FLEET_COORD is set; nil = single-process path (default). It is a
+	// SEPARATE handle from pg (the legacy SQLite business store) — see
+	// server/fleetcoord.go and the coord package.
+	coord *coord.Store
 }
 
 // Settings keys the UI toggles at runtime.
@@ -381,9 +394,27 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[llmusage] create table: %v", err)
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	// Fleet coordination ledger (design Phase 1). Opened only when
+	// ARTEX_FLEET_COORD is set; a fleet-mode SQLite DSN is refused here (fails the
+	// whole boot — correct: coordination must not silently run on SQLite).
+	coordStore, err := openFleetCoord()
+	if err != nil {
+		pg.Close()
+		return nil, fmt.Errorf("fleet coordination: %w", err)
+	}
+	m.coord = coordStore
+	strictContainment := sandbox.EnabledEnv()
+	if strictContainment && strings.TrimSpace(proxyAddr) == "" {
+		_ = pg.Close()
+		return nil, fmt.Errorf("%w: recording proxy address is empty", sandbox.ErrContainmentUnproven)
+	}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
+			if strictContainment {
+				_ = pg.Close()
+				return nil, fmt.Errorf("%w: recording proxy open: %v", sandbox.ErrContainmentUnproven, err)
+			}
 			log.Printf("[traffic] disabled: %v", err)
 		} else {
 			err = tr.RecoverHostDeleteStages(func(_ int64, taskID int64) (bool, error) {
@@ -441,12 +472,40 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if v, ok, _ := pg.GetSetting(settingGlobalProxy); ok {
 		m.globalProxy = strings.TrimSpace(v)
 	}
+	// U28: a deploy can pin the egress in its compose file (ARTEX_GLOBAL_PROXY) so
+	// the documented deployment and the running one cannot drift; an explicit
+	// setting still wins.
+	if m.globalProxy == "" {
+		m.globalProxy = strings.TrimSpace(os.Getenv("ARTEX_GLOBAL_PROXY"))
+	}
+	if strictContainment && m.globalProxy == "" {
+		if m.traffic != nil {
+			_ = m.traffic.Close()
+		}
+		_ = pg.Close()
+		return nil, fmt.Errorf("%w: ARTEX_GLOBAL_PROXY is required", sandbox.ErrContainmentUnproven)
+	}
 	if m.traffic != nil {
 		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
+			if strictContainment {
+				_ = m.traffic.Close()
+				_ = pg.Close()
+				return nil, fmt.Errorf("%w: invalid global proxy: %v", sandbox.ErrContainmentUnproven, err)
+			}
 			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
 		}
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
+	// Authorization gate: build it, apply the off-by-default policy, load the
+	// allow-scope and attach it to the recording proxy BEFORE any task can run,
+	// so no attack/recon egress is possible until an operator arms it.
+	if err := m.setupScopeGate(); err != nil {
+		if m.traffic != nil {
+			_ = m.traffic.Close()
+		}
+		_ = pg.Close()
+		return nil, err
+	}
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.
 	m.syncBrowserMCPProxy()
@@ -813,6 +872,9 @@ func (m *Manager) Close() error {
 	defer m.mu.Unlock()
 	if m.traffic != nil {
 		m.traffic.Close()
+	}
+	if m.coord != nil {
+		m.coord.Close()
 	}
 	return m.pg.Close()
 }

@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/bcyw/artex/sandbox"
 )
 
 // Expr is one leaf DSL clause.
@@ -558,6 +560,9 @@ func (s *AssetStore) QueryDSL(dsl, typ string, taskID int64, limit, offset int) 
 // same per-task source metadata as QueryByTask.
 func (s *AssetStore) QueryDSLInScope(dsl, typ string, taskID int64, limit, offset int) ([]*Asset, error) {
 	if taskID <= 0 {
+		if sandbox.EnabledEnv() {
+			return nil, fmt.Errorf("strict scope: taskID<=0 global asset query refused")
+		}
 		return s.QueryDSL(dsl, typ, 0, limit, offset)
 	}
 	if limit <= 0 {
@@ -606,6 +611,9 @@ func (s *AssetStore) QueryDSLInScope(dsl, typ string, taskID int64, limit, offse
 // Out-of-scope ids are silently dropped from the result (not an error).
 func (s *AssetStore) GetByIDsInScope(taskID int64, ids []int64) ([]*Asset, error) {
 	if taskID <= 0 {
+		if sandbox.EnabledEnv() {
+			return nil, fmt.Errorf("strict scope: taskID<=0 global asset lookup refused")
+		}
 		return s.GetByIDs(ids)
 	}
 	if len(ids) == 0 {

@@ -1,0 +1,21 @@
+version: 1
+name: naabu_ports
+enabled: true
+command: naabu
+args: ["-silent", "-no-color", "-top-ports", "1000", "-timeout", "2000", "-rate", "300"]
+short_description: "Fast TCP port scan of one host (top 1000 ports)."
+description: "SYN/CONNECT port discovery. Use it on a host before assuming \"web only\": alternate HTTP ports often expose the same app with different middleware, and gRPC/admin ports leak more than the edge does."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: host
+    type: string
+    flag: -host
+    required: true
+    description: "Host or IP"
+  - name: top_ports
+    type: integer
+    flag: -top-ports
+    required: false
+    minimum: 10
+    maximum: 65535
+    description: "How many top ports to scan (default 1000)"

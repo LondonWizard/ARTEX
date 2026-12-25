@@ -1,0 +1,49 @@
+# ARTEX net-scan-only bubblewrap attachment.
+#
+# Install the unchanged bwrap >=0.12.0 binary at the dedicated path below. The
+# controller invokes it only after `ip netns exec <session>` and only for the
+# reviewed net-scan profile. This file does not include, replace, or relax the
+# shared bwrap or unpriv_bwrap profiles.
+
+abi <abi/5.0>,
+include <tunables/global>
+
+profile artex_bwrap_netns /usr/libexec/artex-bwrap-netns flags=(attach_disconnected,mediate_deleted) {
+  # bwrap setup runs only after the scoped netns has been joined. AppArmor
+  # permission does not itself grant a capability; the ordinary host UID still
+  # has none. The child transition below is the only raw-capable target.
+  allow capability,
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+  allow userns,
+  allow mount,
+  allow umount,
+  allow pivot_root,
+  allow dbus,
+
+  # no-new-privs requires stacking. Unlike unpriv_bwrap, the dedicated child
+  # explicitly permits net_raw and nothing else from the capability class.
+  allow pix /** -> &artex_bwrap_netns//&artex_netns_raw,
+}
+
+profile artex_netns_raw flags=(attach_disconnected,mediate_deleted) {
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+
+  # The sole capability exception. It is effective only after the controller
+  # has entered the per-session network namespace and passed fresh raw admission.
+  allow capability net_raw,
+
+  # Child execs remain in this profile; no transition to unpriv_bwrap or an
+  # unconfined profile is permitted here.
+  allow pix /** -> &artex_netns_raw,
+}

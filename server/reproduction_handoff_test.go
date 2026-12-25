@@ -160,6 +160,13 @@ func TestReporterRecoversCompleteReproductionHandoff(t *testing.T) {
 	if readReport() != draft {
 		t.Fatal("unavailable material must not alter the existing submission")
 	}
+	// Without a replay receipt the U3 reproducibility gate refuses manual confirmation.
+	if response := request("PATCH", fmt.Sprintf("/api/exploration/findings/%d", recorded.FindingID), `{"status":"confirmed"}`); response.Code != 409 {
+		t.Fatal("repro gate: want 409, got", response.Code, response.Body)
+	}
+	if err := s.m.pg.SetSetting("repro_gate", "off"); err != nil {
+		t.Fatal(err)
+	}
 	if response := request("PATCH", fmt.Sprintf("/api/exploration/findings/%d", recorded.FindingID), `{"status":"confirmed"}`); response.Code != 200 {
 		t.Fatal(response.Code, response.Body)
 	}

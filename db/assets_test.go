@@ -1123,4 +1123,13 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 	if !sawOut {
 		t.Fatalf("taskID<=0 should fall back to global and include out-of-scope asset %d", outIDs[0])
 	}
+
+	// P-1 strict containment removes that global fallback; legacy above is unchanged.
+	t.Setenv("ARTEX_FLEET_SANDBOX", "1")
+	if _, err := assets.QueryDSLInScope(marker, "", 0, 50, 0); err == nil {
+		t.Fatal("strict taskID<=0 DSL query fell back to global assets")
+	}
+	if _, err := assets.GetByIDsInScope(0, outIDs); err == nil {
+		t.Fatal("strict taskID<=0 id lookup fell back to global assets")
+	}
 }

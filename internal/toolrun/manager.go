@@ -10,9 +10,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bcyw/artex/config"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/bcyw/artex/config"
+	"github.com/bcyw/artex/sandbox"
 	"github.com/google/uuid"
 )
 
@@ -32,22 +33,57 @@ type Manager struct {
 	opts   config.Runtime
 	wg     sync.WaitGroup
 	sem    chan struct{}
+
+	strict     bool
+	controller *sandbox.Controller
+	contained  map[string]struct{}
 }
 
 func New(ctx context.Context) *Manager {
 	ctx, cancel := context.WithCancel(ctx)
-	return &Manager{ctx: ctx, cancel: cancel, runs: map[string]*execution{}, opts: config.RuntimeOptions(), sem: make(chan struct{}, 5)}
+	m := &Manager{ctx: ctx, cancel: cancel, runs: map[string]*execution{}, opts: config.RuntimeOptions(), sem: make(chan struct{}, 5), strict: sandbox.EnabledEnv(), contained: map[string]struct{}{}}
+	if m.strict {
+		m.controller = sandbox.New()
+	}
+	return m
 }
 
 func (m *Manager) Close() {
 	m.mu.Lock()
 	m.cancel()
+	if !m.strict {
+		m.mu.Unlock()
+		done := make(chan struct{})
+		go func() { m.wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+		return
+	}
+	shell := m.shell
+	ids := make([]string, 0, len(m.contained))
+	for id := range m.contained {
+		ids = append(ids, id)
+	}
 	m.mu.Unlock()
+	if shell != nil {
+		shell.KillAll()
+		// The SDK keeps PTYs in a separate registry from ordinary tasks. Close
+		// each tracked contained PTY before tearing down its netns.
+		for _, id := range ids {
+			in, _ := json.Marshal(map[string]string{"session_id": id})
+			_, _ = actool.NewShellClose().Call(context.Background(), in, &actool.ToolContext{Tasks: shell})
+		}
+	}
 	done := make(chan struct{})
 	go func() { m.wg.Wait(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
+	}
+	if m.controller != nil {
+		_ = m.controller.Close()
 	}
 }
 
@@ -122,8 +158,46 @@ func (m *Manager) Wrap(t actool.CoreTool) actool.CoreTool {
 func (t *wrapped) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	m := t.manager
 	m.bindShell(tc)
+	name := t.Name()
+	if m.strict {
+		ctx = withController(ctx, m.controller)
+		var err error
+		switch name {
+		case "Bash", "shell_open":
+			input, err = rewriteBash(ctx, input, tc)
+		case "shell_send", "shell_read", "shell_close":
+			id := sessionID(input)
+			m.mu.Lock()
+			_, ok := m.contained[id]
+			m.mu.Unlock()
+			if id == "" || !ok {
+				err = containmentError("%s refused: session is not a tracked contained PTY", name)
+			}
+		}
+		if err != nil {
+			return actool.Result{}, err
+		}
+	}
 	if !t.async {
-		return t.CoreTool.Call(ctx, input, tc)
+		res, err := t.CoreTool.Call(ctx, input, tc)
+		if m.strict && err == nil && !res.IsError {
+			switch name {
+			case "shell_open":
+				var out struct {
+					SessionID string `json:"session_id"`
+				}
+				if json.Unmarshal([]byte(res.Flatten()), &out) == nil && out.SessionID != "" {
+					m.mu.Lock()
+					m.contained[out.SessionID] = struct{}{}
+					m.mu.Unlock()
+				}
+			case "shell_close":
+				m.mu.Lock()
+				delete(m.contained, sessionID(input))
+				m.mu.Unlock()
+			}
+		}
+		return res, err
 	}
 	if err := ctx.Err(); err != nil {
 		return actool.Errorf(err.Error()), nil

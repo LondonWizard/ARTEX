@@ -91,6 +91,10 @@ type Engine struct {
 
 	started  sync.Map // taskID -> bool, so Run is idempotent per task
 	lastAct  sync.Map // taskID -> int64 unix, last planner/worker activity (heartbeat)
+	// stallCounts: intentID -> *atomic.Int64, watchdog aborts per intent (U12).
+	stallCounts sync.Map
+	// idleKicks: taskID -> *atomic.Int64 unix-nanos of the last idle planner wake (U12b).
+	idleKicks sync.Map
 	llmCalls sync.Map // taskID -> *int64, actual planner/worker/main-agent LLM calls
 	paused   sync.Map // taskID -> bool, user-paused (planner + workers idle but loops alive)
 	deleting sync.Map // taskID -> bool, delete barrier (no new task-owned writes)
@@ -145,6 +149,17 @@ type Engine struct {
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
 	readiness func() bool
+
+	// Fleet coordination (server/fleetcoord.go). ownerStr identifies this process in
+	// the shared ledger; leaseTokens maps a claimed intent to the fencing token of
+	// the lease we hold. All nil/empty and unused unless ARTEX_FLEET_COORD is on.
+	ownerOnce   sync.Once
+	ownerStr    string
+	leaseTokens sync.Map
+	// reaperStop stops the FRONTIER-FROM-LEDGER expiry reaper goroutine (fleetcoord.go).
+	// Nil unless the reaper was started (ARTEX_FLEET_COORD on). Closed once by StopFleetReaper.
+	reaperOnce sync.Once
+	reaperStop chan struct{}
 }
 
 type taskRuntime struct {
@@ -818,10 +833,14 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		t.Notify() // already running — just nudge a planning round
 		return
 	}
-	rt := e.registerTaskRoutines(ctx, t.ID, 1+workers)
+	rt := e.registerTaskRoutines(ctx, t.ID, 2+workers)
 	e.deleteMu.RUnlock()
 	e.touch(t.ID)
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
+	// Host-side unlinked-route discovery (leg-4 item 1): one pass per in-scope
+	// host once its linked surface is mapped, feeding live routes back as assets
+	// the planner covers. No-ops unless capture is on and discovery is enabled.
+	runTaskRoutine(rt, func(loopCtx context.Context) { e.discoveryLoop(loopCtx, t) })
 	for i := 0; i < workers; i++ {
 		name := fmt.Sprintf("work#%d", i+1)
 		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
@@ -1014,6 +1033,9 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 		}
 		claimed := e.runWorkerStep(ctx, t, name, worker)
 		e.decInflight(t.ID)
+		if !claimed {
+			e.noteIdle(t, name) // U12b: idle capacity wakes the planner
+		}
 		if !claimed && sleepCtx(ctx, 800*time.Millisecond) {
 			return
 		}
@@ -1053,17 +1075,57 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	hasChatMessage := message != ""
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)
-	emit := func(r db.Activity) { e.emitActivity(t, r) }
+	var wd *stallWatch // armed below once the work context exists (U12)
+	lg := newLoopGuard() // R8: per-run repeat detector
+	var loopAbort func(error)
+	emit := func(r db.Activity) {
+		if wd != nil {
+			if r.Kind == "tool_use" || r.Kind == "tool_result" {
+				wd.progressed()
+			} else {
+				wd.beat()
+			}
+		}
+		if r.Kind == "tool_use" {
+			switch n := lg.observe(r.Tool, r.Summary); n {
+			case loopSteerAt:
+				_ = e.SteerWork(intent.ID, loopSteerMessage(r.Tool, n))
+				log.Printf("[warden] task %s intent #%d: %s repeated %d times -- steered", t.ID, intent.ID, r.Tool, n)
+			case loopAbortAt:
+				log.Printf("[warden] task %s intent #%d: %s repeated %d times -- aborting the run", t.ID, intent.ID, r.Tool, n)
+				if loopAbort != nil {
+					loopAbort(errWorkStalled)
+				}
+			}
+		}
+		e.emitActivity(t, r)
+	}
 	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 领取后回退失败: %v", name, t.ID, intent.ID, err)
 		}
+		e.fleetRelease(intent.ID) // give the durable lease back (no-op if coord off)
 		return true
 	}
+	// Fleet coordination: hold the lease for the whole run, renew it on an
+	// independent 20s goroutine, and abort this run if it is fenced (reclaimed).
+	// No-op when coordination is off.
+	defer e.fleetRelease(intent.ID)
 	// per-work child context so the planner's kill_work can stop just this work.
 	workCtx, workCancel := context.WithCancelCause(ectx)
 	e.registerWork(intent.ID, workCancel)
+	loopAbort = workCancel
+	if e.coordStore() != nil {
+		go e.fleetHeartbeat(workCtx, intent.ID, func() { workCancel(errWorkStalled) })
+	}
+	wdIntent := intent.ID
+	wd = e.startStallWatch(fmt.Sprintf("task %s intent #%d (%s)", t.ID, intent.ID, name), e.stallAfter(), workCancel, func() {
+		if err := t.Store.TouchIntent(wdIntent); err != nil {
+			log.Printf("[watchdog] heartbeat intent #%d: %v", wdIntent, err)
+		}
+	})
+	defer wd.close()
 	// wrap the guard hooks so steer_work can inject a mid-run course-correction
 	// for THIS intent (drained before the worker's next tool call).
 	iid := intent.ID
@@ -1125,7 +1187,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// unregister would always be true (unregister cancels it) → every completed
 	// work would be wrongly marked stopped.
 	workCause := context.Cause(workCtx)
-	killed := workCtx.Err() != nil && ectx.Err() == nil
+	wd.close()
+	stalled := errors.Is(workCause, errWorkStalled) && ectx.Err() == nil
+	killed := workCtx.Err() != nil && ectx.Err() == nil && !stalled
 	action, completeWork := e.detachWork(intent.ID)
 	// A caller may stop waiting and release its in-memory reservation before the
 	// agent honors cancellation. The named context cause remains authoritative and
@@ -1192,6 +1256,29 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		e.touch(t.ID)
 		return true
 	}
+	// U12: the watchdog aborted a silent run. Give the intent back to the frontier
+	// (a fresh run, possibly another worker) up to maxStallReclaims times, then
+	// block it with a reason so the planner re-plans instead of looping.
+	if stalled {
+		n := e.noteStall(intent.ID)
+		next := "open"
+		if n > maxStallReclaims {
+			next = "blocked"
+		}
+		if err := transitionIntentState(t.Store, intent.ID, "running", next); err != nil {
+			log.Printf("[watchdog] task %s intent #%d stall transition: %v", t.ID, intent.ID, err)
+		}
+		if next == "blocked" {
+			_ = t.Store.SetIntentBlockedReason(intent.ID, "stalled")
+		}
+		if _, dl, _ := t.Store.NoteIntentFailure(intent.ID, "watchdog stall"); dl {
+			log.Printf("[dlq] task %s intent #%d dead-lettered after repeated abnormal ends (last: stall)", t.ID, intent.ID)
+		}
+		log.Printf("[watchdog] task %s intent #%d stalled (%d/%d) -> %s", t.ID, intent.ID, n, maxStallReclaims, next)
+		e.touch(t.ID)
+		t.Notify()
+		return true
+	}
 	// killed by the planner: mark stopped (don't write back results, don't auto-reclaim).
 	if killed {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
@@ -1223,6 +1310,16 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	} else {
 		if stateErr := transitionIntentState(t.Store, intent.ID, "running", state); stateErr != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 终态 %s 落库失败: %v", name, t.ID, intent.ID, state, stateErr)
+		}
+		// R12: count abnormal ends (an external LLM-quota outage is not the intent's fault and is not
+		// counted); a normal end clears the consecutive counter.
+		if state == "blocked" {
+			if n, dl, _ := t.Store.NoteIntentFailure(intent.ID, err.Error()); dl {
+				state = "blocked(dead-letter)"
+				log.Printf("[dlq] task %s intent #%d dead-lettered after %d consecutive abnormal ends: %v", t.ID, intent.ID, n, err)
+			}
+		} else {
+			_ = t.Store.NoteIntentSuccess(intent.ID)
 		}
 	}
 	log.Printf("[worker %s] task %s 意图 #%d 结束: %s (写回 %s)", name, t.ID, intent.ID, state, wrote)
@@ -1312,9 +1409,19 @@ func sleepCtx(ctx context.Context, d time.Duration) (done bool) {
 func (e *Engine) claimNext(t *Task, name string) *db.Node {
 	fr, _ := t.Store.Frontier(20)
 	for _, in := range fr {
+		// Fleet coordination: take the durable, shared lease FIRST so the claim
+		// decision is authoritative in the ledger, not in this process's SQLite
+		// row. ok=false ⇒ another fleet process holds it (or a ledger blip, which
+		// fails closed) ⇒ skip. No-op when coordination is off.
+		if !e.fleetClaim(in.ID) {
+			continue
+		}
 		if ok, _ := t.Store.ClaimIntent(in.ID, name); ok {
 			return in
 		}
+		// Lost/failed the local claim after taking the lease — give the lease back
+		// so another worker can take the intent.
+		e.fleetRelease(in.ID)
 	}
 	return nil
 }

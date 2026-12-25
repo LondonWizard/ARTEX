@@ -1,0 +1,31 @@
+version: 1
+name: nuclei_scan
+enabled: true
+command: nuclei
+args: ["-silent", "-no-color", "-jsonl", "-stats=false", "-timeout", "15", "-retries", "1"]
+short_description: "Run nuclei templates against one URL (known-CVE and misconfig coverage)."
+description: "Runs the nuclei template set on a single target URL. Use severity to focus (critical,high) and tags to narrow (cve,nextjs,rails,exposure). Output is JSONL, one finding per line, with the template id, matched-at URL and extracted data. This is a HINT generator: a nuclei hit is a lead to verify by hand, not a finding."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: target
+    type: string
+    position: 0
+    required: true
+    description: "Full URL or host to scan, e.g. https://api.example.com"
+  - name: severity
+    type: string
+    flag: -severity
+    required: false
+    description: "Comma-separated severities to include"
+  - name: tags
+    type: string
+    flag: -tags
+    required: false
+    description: "Template tags filter, e.g. cve,exposure,rails"
+  - name: rate
+    type: integer
+    flag: -rate-limit
+    required: false
+    minimum: 1
+    maximum: 500
+    description: "Max requests per second (default 150)"

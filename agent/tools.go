@@ -54,11 +54,14 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
 	findingRecorder FindingRecorder
-	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
-	cs              *db.CompanyStore // company store (optional)
-	ts              *db.ExplorationStore
-	worker          string
-	taskID          int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	// replayProxy / replayCA: how submit_poc reaches targets (recording proxy + MITM CA path). U2.
+	replayProxy string
+	replayCA    string
+	as          *db.AssetStore   // asset store (optional; nil = asset tools not available)
+	cs          *db.CompanyStore // company store (optional)
+	ts          *db.ExplorationStore
+	worker      string
+	taskID      int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -1319,7 +1322,21 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	// resolve 且 collect:true；明确不收与目录外自造类型在建节点前拒建。
 	// 空类型 = 纯侦察意图，放行且 payload 不写类型键。校验通过后落目录规范名
 	// （别名写法折叠，不存别名原文）与证明物（调用方给的优先，缺省取目录值）。
+	// U14: TTL expiry + open cap + duplicate rejection, enforced in code.
+	routeKey := ""
+	if it.Route != nil {
+		routeKey = routeIdentityFor(normalizedRoute(it.Route))
+	}
+	novelty := db.IntentNoveltyKey(it.Summary, routeKey)
+	if t.ts != nil {
+		if err := t.ts.CheckIntentAdmission(novelty); err != nil {
+			return 0, err
+		}
+	}
 	payload := map[string]any{"summary": it.Summary}
+	if novelty != "" {
+		payload["novelty_key"] = novelty
+	}
 	if vulnType := strings.TrimSpace(it.VulnType); vulnType != "" {
 		catalog := srcCatalog()
 		entry, ok := catalog.lookup(vulnType)
@@ -1540,7 +1557,7 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。先查 list_findings：同根因补强已有 finding，独立根因在 description 说明不同成因，并在 evidence/traffic_refs 提供实际支撑；新 URL、名称或严重度不是独立依据。同类上限停止新增探索，不单独拒绝已有独立根因证据。description / impact / remediation 按交付报告文体填写：直接描述功能与根因、已验证的影响、可执行的修复，不写工具名、检索过程或“未绑定流量”之类的过程说明。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
+	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。先查 list_findings：同根因补强已有 finding，独立根因在 description 说明不同成因，并在 evidence/traffic_refs 提供实际支撑；新 URL、名称或严重度不是独立依据。同类上限停止新增探索，不单独拒绝已有独立根因证据。description / impact / remediation 按交付报告文体填写：直接描述功能与根因、已验证的影响、可执行的修复，不写工具名、检索过程或“未绑定流量”之类的过程说明。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。"+pocRule, obj(map[string]any{
 		"vulnclass": str("可选：漏洞类别；省略时取当前意图的 vuln_type，填写时须与意图类型一致"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要（工作记录，不是报告正文）"),
 		"intent_id": idp("当前任务的意图 id；worker 省略时采用本轮意图，不能改指其他意图"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本：保留复现所需的身份前提、完整操作顺序、延迟触发与关键观察，不受预览行数限制。已有核实的 HTTP 抓包且绑定可用时，可选用 traffic_refs 保存完整请求/响应；未抓包、关闭绑定或非 HTTP 时直接保留完整 PoC、命令与输出，不为补包重新探测"),
@@ -1548,6 +1565,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"impact":           str("漏洞危害（交付文体）：已验证的数据/权限影响，分条量化"),
 		"remediation":      str("修复建议（交付文体）：可执行的参数级修复，分条"),
 		"session":          str("可选：测试账号与会话上下文。凭据相关性规则：复现依赖登录态/特定账号时才写账号与凭据（角色、账号标识、复验用 Cookie/token、账号来源、隔离方式）；漏洞本身未登录即可复现且与凭据无关时，整段省略，不写无关账号密码"),
+		"poc":              pocBundleSchema,
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
@@ -1559,6 +1577,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
 			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
+			PoC                                          json.RawMessage   `json:"poc"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -1622,6 +1641,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if entry, ok := catalog.lookup(vulnClass); ok {
 			vulnClass = entry.Name
 		}
+		if strings.TrimSpace(a.Name) == "" {
+			// The audit counted 69 untitled findings: a report needs a title. Derive
+			// one from the summary's first sentence rather than storing "".
+			a.Name = deriveFindingTitle(a.Summary, a.Description)
+		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: intentID, VulnClass: vulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs),
 			Description: a.Description, Impact: a.Impact, Remediation: a.Remediation, Session: a.Session}
 		// Auto-binding off: ignore the evidence params instead of rejecting the call.
@@ -1674,10 +1698,23 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		result := struct {
 			*db.RecordedFinding
-			EvidenceStatus  string `json:"evidence_status"`
-			EvidenceNote    string `json:"evidence_note,omitempty"`
-			ExplorationNote string `json:"exploration_note,omitempty"`
+			EvidenceStatus  string      `json:"evidence_status"`
+			EvidenceNote    string      `json:"evidence_note,omitempty"`
+			ExplorationNote string      `json:"exploration_note,omitempty"`
+			PoCReplay       *pocOutcome `json:"poc_replay,omitempty"`
+			PoCNote         string      `json:"poc_note,omitempty"`
 		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
+		if recorded.DuplicateOf > 0 {
+			result.PoCNote = fmt.Sprintf("DUPLICATE: same route and class as finding %d of this task; this row is marked duplicate. Strengthen finding %d (submit_poc on it if it has none) instead of re-reporting.", recorded.DuplicateOf, recorded.DuplicateOf)
+		} else if len(a.PoC) > 0 && string(a.PoC) != "null" {
+			if out, perr := t.runPoC(ctx, recorded.FindingID, a.PoC); perr != nil {
+				result.PoCNote = "POC NOT ACCEPTED: " + perr.Error() + " -- fix it and call submit_poc(finding_id, bundle)"
+			} else {
+				result.PoCReplay = out
+			}
+		} else {
+			result.PoCNote = fmt.Sprintf("PENDING: no PoC bundle yet. Call submit_poc(finding_id=%d, bundle); unreplayed findings are never reported.", recorded.FindingID)
+		}
 		if n, limit, reached := t.srcClassCapReached(vulnClass); reached {
 			result.ExplorationNote = fmt.Sprintf("同类上限 %d/%d：证据已保存，停止新增探索；同根因请补强已有 finding，接收证据不重开停止路线", n, limit)
 		}
@@ -2837,6 +2874,10 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(), t.continueIntent(),
+		// recall_bug_memory：规划新目标时查跨目标漏洞记忆，复用并串联已知利用原语。
+		t.recallBugMemory(),
+		// Axis-1 P1a: offline CVE -> reviewed check candidates (default OFF).
+		t.mapExploitKnowledge(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),
 		// list_companies：查看企业列表 + scope + 资产数（拿 company_id / 理解归属范围）。
@@ -2851,4 +2892,26 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
 	}
+}
+
+// deriveFindingTitle takes the first sentence of the summary (else description),
+// trimmed to 120 runes.
+func deriveFindingTitle(summary, description string) string {
+	src := strings.TrimSpace(summary)
+	if src == "" {
+		src = strings.TrimSpace(description)
+	}
+	for _, sep := range []string{"\n", ". ", "。", "；", "; "} {
+		if i := strings.Index(src, sep); i > 0 {
+			src = src[:i]
+		}
+	}
+	r := []rune(strings.TrimSpace(src))
+	if len(r) > 120 {
+		r = append(r[:117], []rune("...")...)
+	}
+	if len(r) == 0 {
+		return "Untitled finding"
+	}
+	return string(r)
 }

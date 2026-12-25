@@ -1,0 +1,14 @@
+version: 1
+name: trufflehog_scan
+enabled: true
+command: trufflehog
+args: ["filesystem", "--no-update", "--json", "--no-verification"]
+short_description: "Scan a local directory (saved JS bundles, archives, maps) for secrets."
+description: "Secret scanner over files you already downloaded (JS chunks, source maps, build archives). Every key it reports must be TESTED before it becomes a finding: send it in the documented header and see whether the API accepts it, then note what it can reach. --no-verification keeps it offline-safe; drop it for providers that support live checks."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: path
+    type: string
+    position: 0
+    required: true
+    description: "Local directory or file to scan"

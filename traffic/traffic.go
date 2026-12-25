@@ -34,6 +34,8 @@ import (
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/bcyw/artex/db"
+	"github.com/bcyw/artex/scopegate"
+	"github.com/google/uuid"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	_ "modernc.org/sqlite"
 )
@@ -172,6 +174,17 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// gate is the process-wide authorization gate consulted on every request
+	// before it egresses (see gate.go, sink.Requestheaders). Nil = no gate wired
+	// (legacy/tests); the proxy then records as before. When wired, an out-of-scope
+	// or attack-disabled request is answered locally with a 403 and never sent.
+	gate *scopegate.Gate
+	// egress holds the resolved identity targets see for our traffic — the egress
+	// source IP, the stable User-Agent, and the upstream descriptor — so every
+	// recorded exchange can be annotated with how the company can find it in their
+	// logs. Resolved best-effort; nil until resolved.
+	egress  atomic.Pointer[EgressIdentity]
+	blocked atomic.Int64 // count of requests refused by the scope gate
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -220,7 +233,28 @@ func Open(dir, addr string) (*Traffic, error) {
 	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
 	// every captured request — intercepted AND transparently tunneled — is
 	// forwarded through it instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	p.SetUpstreamProxy(func(req *http.Request) (*url.URL, error) {
+		// SCOPE DECISION BEFORE ANY UPSTREAM DIAL (closes the HTTPS pre-gate leak).
+		// go-mitmproxy funnels every egress path -- the HTTPS dial-first server-cert
+		// mirror in handleConnect, the HTTP attack path, transparent passthrough and
+		// websocket -- through getUpstreamConn -> getUpstreamProxyUrl -> this closure,
+		// and that runs BEFORE the net.Dial to the target. handleConnect fires the
+		// per-request gate (sink.Requestheaders) but then ignores its 403 and dials
+		// upstream to mirror the server cert, so an out-of-scope CONNECT used to see a
+		// full TCP+TLS session before being refused. Deciding scope here, on the
+		// CONNECT line, and returning an error refuses the dial itself: ZERO bytes
+		// reach the target for an out-of-scope host, over HTTP and HTTPS alike.
+		if g := t.gate; g != nil && req != nil {
+			host := scopeHost(req)
+			if ok, reason := g.Allow(host); !ok {
+				// Requestheaders already counted+logged the block for this flow; this
+				// records that the upstream dial itself was refused (0 egress to target).
+				log.Printf("[scopegate] upstream dial refused before connect (0 egress): %s -- %s", host, reason)
+				return nil, fmt.Errorf("scopegate: refused %q before dial -- %s", host, reason)
+			}
+		}
+		return t.upstream.Load(), nil
+	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
@@ -332,6 +366,18 @@ func ensureBodyOmittedColumn(ctx context.Context, conn *sql.Conn) error {
 
 // hostOnly strips an optional :port, so passthrough keys match whether the host
 // arrives as "example.com:443" (CONNECT) or "example.com" (request URL).
+// scopeHost extracts the bare hostname the scope gate decides on from a proxy
+// request, whether it arrived as a CONNECT ("example.com:443") or as an absolute
+// HTTP URL ("http://example.com/..."). It never returns a port.
+func scopeHost(req *http.Request) string {
+	if req.URL != nil {
+		if h := req.URL.Hostname(); h != "" {
+			return h
+		}
+	}
+	return hostOnly(req.Host)
+}
+
 func hostOnly(hostport string) string {
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
 		return h
@@ -469,6 +515,31 @@ func proxyCausedErr(err error) bool {
 	return false
 }
 
+// trafficIDLegacy restores the pre-Phase-1 traffic-id behaviour when
+// ARTEX_TRAFFIC_ID_LEGACY=1 is set: ids of the form "<unix>-<seq%10000>" and
+// INSERT OR REPLACE. It is the one-flag rollback for the Phase-1 traffic-id fix.
+// Default (unset) = UUIDv7 ids + plain INSERT.
+var trafficIDLegacy = os.Getenv("ARTEX_TRAFFIC_ID_LEGACY") == "1"
+
+// nextTrafficID returns a globally-unique, time-ordered exchange id. UUIDv7's leading
+// 48 bits are the capture time in milliseconds, so the lexicographic order of the id
+// string equals capture order — the `ORDER BY ..., id DESC` recency tiebreak in Get
+// stays a stable total order. The OLD scheme ("<unix>-<seq%10000>") collided whenever
+// the global sequence wrapped 10000 within one second (routine under a large fleet),
+// and INSERT OR REPLACE then silently overwrote a previously captured exchange — the
+// north-star evidence store losing a row. Under the legacy flag the old form is kept.
+// On the astronomically-unlikely UUID RNG error the fallback uses an UNBOUNDED sequence
+// (no modulo), so it is still collision-free, never reintroducing the wrap bug.
+func (t *Traffic) nextTrafficID(now time.Time) string {
+	if trafficIDLegacy {
+		return fmt.Sprintf("%d-%04d", now.Unix(), t.seq.Add(1)%10000)
+	}
+	if id, err := uuid.NewV7(); err == nil {
+		return id.String()
+	}
+	return fmt.Sprintf("%d-%020d", now.UnixNano(), t.seq.Add(1))
+}
+
 // record persists one exchange entirely in SQLite: metadata, bodies and the
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
@@ -480,13 +551,19 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
-	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	id := t.nextTrafficID(now)
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
+	// Reproducibility annotation: stamp how the receiving company can find THIS
+	// request in their logs — our egress source IP, the stable UA actually used,
+	// and the exact capture time in UTC. These X-ARTEX-* lines are annotations of
+	// the stored capture only (the request already went out); a replayer must strip
+	// X-ARTEX-* before re-sending. Kept in req_head so they travel into every
+	// evidence snapshot with zero schema change.
+	reqHead += t.egressAnnotation(now)
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
@@ -502,7 +579,15 @@ func (t *Traffic) record(f *mproxy.Flow) {
 
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+	// Phase 1 (traffic-id UUIDv7 fix): plain INSERT so an id collision ERRORS loudly and
+	// the PRIOR exchange is preserved, instead of INSERT OR REPLACE silently overwriting
+	// captured evidence. With UUIDv7 ids a collision is practically impossible; the legacy
+	// flag restores the old second+seq%10000 id and replace-on-collision behaviour.
+	insertVerb := "INSERT"
+	if trafficIDLegacy {
+		insertVerb = "INSERT OR REPLACE"
+	}
+	res, err := tx.Exec(insertVerb+` INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
 		len(f.Request.Body), len(f.Response.Body))
@@ -516,7 +601,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 		return
 	}
 
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+	if _, err := tx.Exec(insertVerb+` INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`,
 		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", url, err)
@@ -965,8 +1050,9 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	if strings.EqualFold(strings.TrimSpace(f.Order), "asc") {
 		dir = "ASC"
 	}
-	// id embeds capture timestamp + sequence, so a trailing id DESC makes the order
-	// total and pagination stable even when the sort column has many ties.
+	// id is a time-ordered UUIDv7 (or, under the legacy flag, "<unix>-<seq>"); either way
+	// it is unique and capture-ordered, so a trailing id DESC makes the order total and
+	// pagination stable even when the sort column has many ties.
 	sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges` +
 		where + ` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ? OFFSET ?`
 	qargs := append(append([]any{}, args...), size, page*size)

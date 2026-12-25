@@ -414,13 +414,10 @@ func (s *ExplorationStore) DeleteGoal(id int64) error {
 // backend restart or crashed worker goroutine left it stuck) would otherwise spin
 // forever in the UI. Workers resume from their transcript, so reopening is safe.
 func (s *ExplorationStore) ResetRunningIntents() (int64, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET updated_at=now(), state='open', completed_at=NULL, blocked_reason=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	// R12: each reset counts as one abnormal end; a deterministic crasher is dead-lettered after
+	// IntentDeadLetterAfter consecutive ones instead of being re-run on every boot.
+	n, _, err := s.db.ReclaimRunningIntents(s.expID)
+	return n, err
 }
 
 // ReopenIntent flips ONE not-successfully-finished intent (blocked/exhausted/stopped)
@@ -436,6 +433,10 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent'
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		// R12: an explicit single rerun is the named decision that revives a dead letter.
+		_ = s.clearDeadLetter(id)
+	}
 	return n > 0, nil
 }
 
@@ -443,8 +444,10 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent'
 // (batch rerun after e.g. an LLM/network outage that blocked many at once). Returns the
 // number reopened. Workers resume from their transcripts; kept graph writes remain.
 func (s *ExplorationStore) ReopenBlockedIntents() (int64, error) {
+	// R12: a dead-lettered intent is never revived by a batch rerun (only by an explicit single rerun).
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET updated_at=now(), state='open', completed_at=NULL, blocked_reason=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
+WHERE exploration_id=$1 AND kind='intent' AND state='blocked'
+  AND (blocked_reason IS NULL OR blocked_reason NOT LIKE 'dead-letter:%')`, s.expID)
 	if err != nil {
 		return 0, err
 	}
@@ -1352,6 +1355,12 @@ func (s *ExplorationStore) HasOpenGoal() (bool, error) {
 	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes
 WHERE exploration_id=$1 AND kind='goal' AND state='open')`, s.expID).Scan(&exists)
 	return exists, err
+}
+
+// TouchIntent refreshes a running intent's updated_at (watchdog heartbeat, U11).
+func (s *ExplorationStore) TouchIntent(id int64) error {
+	_, err := s.db.Exec(`UPDATE exploration_nodes SET updated_at=now() WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running'`, id, s.expID)
+	return err
 }
 
 // ClaimIntent atomically moves an open intent to running. Returns true if claimed.

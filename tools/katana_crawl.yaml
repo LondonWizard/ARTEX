@@ -1,0 +1,21 @@
+version: 1
+name: katana_crawl
+enabled: true
+command: katana
+args: ["-silent", "-no-color", "-jc", "-d", "2", "-kf", "all", "-timeout", "15"]
+short_description: "Crawl a site and print discovered URLs/endpoints (includes JS-parsed routes)."
+description: "Headless-capable crawler. -jc parses JavaScript for endpoint strings, which is how the SPA-only API routes are found. Feed the output into insert_assets as endpoint assets. Depth 2 by default keeps it from wandering; raise it only for a host you have already mapped."
+agents: ["worker", "retester", "planner"]
+parameters:
+  - name: target
+    type: string
+    position: 0
+    required: true
+    description: "Seed URL, e.g. https://example.com"
+  - name: depth
+    type: integer
+    flag: -d
+    required: false
+    minimum: 1
+    maximum: 5
+    description: "Crawl depth (default 2)"
