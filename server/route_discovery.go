@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	pgdb "github.com/bcyw/artex/db"
+	"github.com/bcyw/artex/spinewire"
 )
 
 // Host-side automatic unlinked-route discovery (leg-4 item 1). Leg 3 proved the
@@ -128,6 +130,13 @@ func (e *Engine) discoveryEligibleHosts(minPaths int, done map[string]bool) []st
 			if ok, _ := e.m.scopeGate.Allow(h); !ok {
 				continue
 			}
+		}
+		// Spine (D1): authorise by NAME against ARTEX_ALLOW, which is separate from
+		// the list of targets. Without this, a host named by hostname was checked
+		// by resolved address, so an appliance whose certificate carries a DNS SAN
+		// and no IP SAN could never be reached. No-op unless ARTEX_SPINE=1.
+		if ok, _ := spinewire.PermitHost(h); !ok {
+			continue
 		}
 		hosts = append(hosts, h)
 	}
@@ -364,12 +373,58 @@ func (e *Engine) discoveryClient() *http.Client {
 			}
 		}
 	}
+	// Spine (D2/D3): the ServerName is the name the caller asked for, not the address
+	// the socket opens to, so a certificate carrying a DNS SAN and no IP SAN verifies.
+	// Policy comes from ARTEX_TLS_POLICY (strict | pinned | skip). A `skip` is
+	// recorded rather than silent, because a self-signed console is itself a finding.
+	// No-op unless ARTEX_SPINE=1.
+	if spinewire.Enabled() {
+		if cfg, _, err := spinewire.TLSFor(""); err == nil && cfg != nil {
+			if tr.TLSClientConfig == nil {
+				tr.TLSClientConfig = cfg
+			} else {
+				// Keep the recording proxy's CA pool; take policy from the spine.
+				tr.TLSClientConfig.InsecureSkipVerify = cfg.InsecureSkipVerify
+				tr.TLSClientConfig.MinVersion = cfg.MinVersion
+				tr.TLSClientConfig.ServerName = cfg.ServerName
+			}
+		}
+	}
 	// Do NOT follow redirects: a 301/302 is itself an existence signal.
 	return &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 // discoveryProbe issues one GET and returns (status, bodyLen, allowHeader, errString). status 0 = error.
 func discoveryProbe(ctx context.Context, client *http.Client, u string) (int, int, string, string) {
+	// Spine (D10): route the decision through the single dial choke point, which
+	// composes D1 (contact authorisation), D2/D3 (TLS policy) and D4 (auth budget)
+	// before any socket opens. A refusal here is local: no request is sent. This is
+	// the defect that drove a console into "429 AUTHENTICATION_FAILED_LIMIT_REACHED"
+	// and locked its own operator out of the device under test.
+	// No-op unless ARTEX_SPINE=1.
+	if spinewire.Enabled() {
+		host := hostOfURL(u)
+		var addr netip.Addr
+		if host != "" {
+			if a, err := netip.ParseAddr(host); err == nil {
+				addr = a
+			}
+		}
+		port := 443
+		if pu, err := url.Parse(u); err == nil && pu.Port() != "" {
+			if p, err := strconv.Atoi(pu.Port()); err == nil {
+				port = p
+			}
+		}
+		out, err := spinewire.AdmitDial(host, addr, port, "", false)
+		if err != nil {
+			return 0, 0, "", "spine: dial admission error: " + err.Error()
+		}
+		if !out.Allowed {
+			return 0, 0, "", "spine: dial refused (" + out.Reason + ")"
+		}
+	}
+
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(rctx, http.MethodGet, u, nil)
@@ -381,8 +436,38 @@ func discoveryProbe(ctx context.Context, client *http.Client, u string) (int, in
 		return 0, 0, "", err.Error()
 	}
 	defer resp.Body.Close()
+	if spinewire.Enabled() {
+		spinewire.ObserveAuthResult(hostOfURL(u), "", resp.StatusCode, retryAfterOf(resp))
+	}
 	n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	return resp.StatusCode, int(n), resp.Header.Get("Allow"), ""
+}
+
+// hostOfURL returns the host part of u, or "" when it cannot be parsed.
+func hostOfURL(u string) string {
+	pu, err := url.Parse(u)
+	if err != nil {
+		return ""
+	}
+	return pu.Hostname()
+}
+
+// retryAfterOf parses a Retry-After header into a duration. Both forms are legal:
+// a number of seconds and an HTTP date.
+func retryAfterOf(resp *http.Response) time.Duration {
+	v := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if when, err := http.ParseTime(v); err == nil {
+		if d := time.Until(when); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 var discoveryInteresting = map[int]bool{
