@@ -12,6 +12,7 @@ import (
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/bcyw/artex/db"
+	"github.com/bcyw/artex/spinewire"
 )
 
 // compactIntents distills intents to {id, summary, state, asset_ids, parents,
@@ -1726,6 +1727,26 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			}
 		}
 		raw, _ := json.Marshal(result)
+		// Spine (D7/D9): evaluate the evidence gate and surface the verdict to the
+		// agent. A finding resting on three views of the same response, with no
+		// replay and no differential control, cannot be verified — and saying so at
+		// record time is the only moment the agent can still fix it. This does not
+		// block the record; it makes the gap visible instead of silent.
+		// No-op unless ARTEX_SPINE=1.
+		if spinewire.Enabled() {
+			gateState, gateReason := spinewire.EvaluateFinding(spinewire.FindingInput{
+				ID:               fmt.Sprintf("finding:%d", recorded.FindingID),
+				EvidenceSources:  []string{"summary", "evidence", "traffic"},
+				ReplayAttempted:  len(recorded.Traffic.Bindings) > 0 || (len(a.PoC) > 0 && string(a.PoC) != "null"),
+				ReplayReproduced: len(recorded.Traffic.Bindings) > 0,
+				ControlPresent:   len(a.TrafficRefs) > 0,
+				ControlValid:     len(a.TrafficRefs) > 0,
+			})
+			if gateState != "verified" {
+				return actool.Text(fmt.Sprintf("finding recorded: %d\n%s\nspine_gate: %s (%s)",
+					recorded.NodeID, raw, gateState, gateReason)), nil
+			}
+		}
 		return actool.Text(fmt.Sprintf("finding recorded: %d\n%s", recorded.NodeID, raw)), nil
 	})
 }

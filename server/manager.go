@@ -20,6 +20,7 @@ import (
 	pgdb "github.com/bcyw/artex/db"
 	"github.com/bcyw/artex/enrich"
 	"github.com/bcyw/artex/guard"
+	"github.com/bcyw/artex/spinewire"
 	"github.com/bcyw/artex/intercept"
 	"github.com/bcyw/artex/sandbox"
 	"github.com/bcyw/artex/scopegate"
@@ -505,6 +506,33 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 		_ = pg.Close()
 		return nil, err
+	}
+	// Spine (D5): probe the required toolchain once at startup and report what is
+	// missing. Without this a missing binary surfaces mid-engagement as a silent
+	// "recipe unavailable", which is indistinguishable from a target that refused.
+	// No-op unless ARTEX_SPINE=1.
+	if spinewire.Enabled() {
+		var missing []string
+		for _, st := range spinewire.ProbeTools() {
+			if !st.Available {
+				missing = append(missing, st.Name)
+			}
+		}
+		if len(missing) > 0 {
+			log.Printf("[spine] toolchain doctor: %d of %d required binaries missing: %s",
+				len(missing), len(spinewire.RequiredTools), strings.Join(missing, ", "))
+		} else {
+			log.Printf("[spine] toolchain doctor: all %d required binaries present", len(spinewire.RequiredTools))
+		}
+		// Spine (D11/D12): open the memory store so its migrations run before any
+		// instruction is ingested, and record the fact that the inbox is live. The
+		// store holds the refutation ledger (what was already disproved on this
+		// target) and the instruction inbox with its provenance.
+		if store, err := spinewire.Memory(); err != nil {
+			log.Printf("[spine] memory store unavailable: %v (refutation ledger and inbox disabled)", err)
+		} else if store != nil {
+			log.Printf("[spine] memory store ready (refutation ledger + instruction inbox)")
+		}
 	}
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.

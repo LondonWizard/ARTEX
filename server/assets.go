@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/bcyw/artex/db"
+	"github.com/bcyw/artex/spinewire"
 )
 
 // companyScopeInputs accepts both the new [{kind,value}] contract and the
@@ -543,6 +544,36 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.TaskID > 0 {
 			_ = as.SetTaskAssetSource(req.TaskID, id, "api", "通过资产 API 登记", nil)
+		}
+		// Spine (D6): a discovered (host, port, service) tuple becomes a candidate
+		// finding here. This is the defect that produced zero findings against
+		// 25,246 activity rows: discovery wrote assets, and nothing ever promoted
+		// them. The asset id is the evidence reference, so a candidate can always
+		// be traced back to the row that produced it. No-op unless ARTEX_SPINE=1.
+		if req.TaskID > 0 && spinewire.Enabled() {
+			ev := fmt.Sprintf("asset:%d", id)
+			var tuples []spinewire.PromotedTuple
+			switch a.Type {
+			case "ip":
+				for _, p := range a.OpenPorts {
+					tuples = append(tuples, spinewire.PromotedTuple{
+						Host: a.IP, Port: p.Port, Service: p.Service, EvidenceRef: ev, Tool: "asset-ingest",
+					})
+				}
+			case "service":
+				if a.Port > 0 {
+					host := a.ServiceIP
+					if host == "" {
+						host = a.IP
+					}
+					tuples = append(tuples, spinewire.PromotedTuple{
+						Host: host, Port: a.Port, Service: a.ServiceName, EvidenceRef: ev, Tool: "asset-ingest",
+					})
+				}
+			}
+			if len(tuples) > 0 {
+				spinewire.Promote(tuples)
+			}
 		}
 		results = append(results, result{Index: i, ID: id, Type: a.Type})
 	}
